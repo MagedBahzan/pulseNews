@@ -1,0 +1,17 @@
+{
+  "name": "newswepsite-admin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local desktop control panel for writing and managing NewsPulse articles (Electron + local MongoDB)",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "mongodb": "^6.12.0"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

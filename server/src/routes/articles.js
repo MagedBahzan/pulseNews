@@ -1,0 +1,133 @@
+import { Router } from 'express';
+import Article from '../models/Article.js';
+import { CATEGORIES } from '../data/articles.js';
+
+const router = Router();
+const LIST_FIELDS = '-content -gallery';
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,159}$/i;
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Express can hand arrays/objects for repeated or nested query params; only accept plain strings.
+function pickString(value, maxLength) {
+  return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
+}
+
+router.get('/articles', async (req, res, next) => {
+  try {
+    const category = pickString(req.query.category, 40);
+    const q = pickString(req.query.q, 80);
+    const sort = pickString(req.query.sort, 20) || 'latest';
+    const page = pickString(req.query.page, 10);
+    const limit = pickString(req.query.limit, 10);
+    const filter = {};
+
+    if (category && category !== 'All') filter.category = category;
+    if (q) {
+      const terms = q
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 6)
+        .map((term) => term.slice(0, 40));
+      filter.$and = terms.map((term) => {
+        const rx = new RegExp(`\\b${escapeRegex(term)}`, 'i');
+        return { $or: [{ title: rx }, { summary: rx }, { tags: rx }, { author: rx }] };
+      });
+    }
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(24, Math.max(1, parseInt(limit, 10) || 9));
+    const sortMap = {
+      latest: { publishedAt: -1 },
+      oldest: { publishedAt: 1 },
+      popular: { views: -1 },
+    };
+    const sortObj = sortMap[sort] || sortMap.latest;
+
+    const [articles, total] = await Promise.all([
+      Article.find(filter, LIST_FIELDS)
+        .sort(sortObj)
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum),
+      Article.countDocuments(filter),
+    ]);
+
+    res.json({
+      articles,
+      total,
+      page: pageNum,
+      pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/articles/featured', async (req, res, next) => {
+  try {
+    const limit = Math.min(6, Math.max(1, parseInt(pickString(req.query.limit, 10), 10) || 4));
+    const articles = await Article.find({ featured: true }, LIST_FIELDS)
+      .sort({ publishedAt: -1 })
+      .limit(limit);
+    res.json({ articles });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/articles/trending', async (req, res, next) => {
+  try {
+    const limit = Math.min(10, Math.max(1, parseInt(pickString(req.query.limit, 10), 10) || 5));
+    const articles = await Article.find({}, LIST_FIELDS)
+      .sort({ views: -1 })
+      .limit(limit);
+    res.json({ articles });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/articles/:slug', async (req, res, next) => {
+  try {
+    const slug = req.params.slug;
+    if (typeof slug !== 'string' || !SLUG_PATTERN.test(slug)) {
+      return res.status(404).json({ message: 'Article not found' });
+    }
+    const article = await Article.findOneAndUpdate(
+      { slug },
+      { $inc: { views: 1 } },
+      { new: true }
+    );
+    if (!article) {
+      return res.status(404).json({ message: 'Article not found' });
+    }
+
+    const related = await Article.find(
+      { category: article.category, _id: { $ne: article._id } },
+      LIST_FIELDS
+    )
+      .sort({ publishedAt: -1 })
+      .limit(3);
+
+    res.json({ article, related });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/categories', async (req, res, next) => {
+  try {
+    const counts = await Article.aggregate([
+      { $group: { _id: '$category', count: { $sum: 1 } } },
+    ]);
+    const countMap = Object.fromEntries(counts.map((c) => [c._id, c.count]));
+    const categories = CATEGORIES.map((name) => ({ name, count: countMap[name] || 0 }));
+    res.json({ categories, total: Object.values(countMap).reduce((a, b) => a + b, 0) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+export default router;
