@@ -6,7 +6,7 @@ import { MongoClient, ObjectId } from 'mongodb';
 import { startLocalMongo, LOCAL_PORT, DB_PATH } from '../server/src/localMongo.js';
 import { config as serverConfig } from '../server/src/config.js';
 import { CATEGORIES } from '../server/src/data/articles.js';
-import { createAuth } from './auth.js';
+import { createUserService } from './users.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ENV_PATH = path.resolve(__dirname, '..', 'server', '.env');
@@ -18,6 +18,7 @@ const MAX_GALLERY = 12;
 const SESSION_IDLE_MS = 16 * 60 * 1000;
 const SETTINGS_ENC_PREFIX = 'enc:v1:';
 const RENDERER_URL = pathToFileURL(path.join(__dirname, 'renderer', 'index.html')).href;
+const REVIEW_STATUSES = ['pending', 'rejected'];
 
 let client = null;
 let db = null;
@@ -26,8 +27,8 @@ let lastDbError = '';
 let config = { serverUri: DEFAULT_SERVER_URI, database: DEFAULT_DB_NAME, syncServerEnv: true };
 let configSource = 'default';
 let mainWindow = null;
-let auth = null;
-const session = { authed: false, lastActivity: 0 };
+const users = createUserService({ getDb: () => db });
+const session = { authed: false, userId: null, username: '', role: '', lastActivity: 0 };
 
 // ---------- config helpers ----------
 
@@ -38,7 +39,6 @@ const displayHost = (uri) =>
     .split(/[/?]/)[0];
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
-const authFile = () => path.join(app.getPath('userData'), 'auth.json');
 
 function canEncryptSettings() {
   try {
@@ -218,6 +218,7 @@ async function connectTo(target, { autostart = true } = {}) {
   db = newDb;
   mongoVersion = info?.version || null;
   lastDbError = '';
+  await users.ensureIndexes().catch((err) => console.warn('[admin] could not create user indexes:', err.message));
   console.log(`[admin] connected to MongoDB ${mongoVersion || ''} at ${displayHost(target.serverUri)} / ${target.database}`);
 }
 
@@ -262,6 +263,8 @@ function slugify(text) {
 
 const iso = (d) => (d instanceof Date ? d.toISOString() : d ? new Date(d).toISOString() : null);
 
+const articleStatus = (doc) => (REVIEW_STATUSES.includes(doc.status) ? doc.status : 'published');
+
 function toListItem(doc) {
   return {
     id: String(doc._id),
@@ -276,6 +279,20 @@ function toListItem(doc) {
     featured: Boolean(doc.featured),
     publishedAt: iso(doc.publishedAt),
     updatedAt: iso(doc.updatedAt),
+    status: articleStatus(doc),
+    submittedBy: doc.submittedByName || null,
+    submittedAt: iso(doc.submittedAt),
+    reviewedBy: doc.reviewedBy || null,
+    reviewedAt: iso(doc.reviewedAt),
+    rejectionReason: doc.rejectionReason || '',
+    createdBy: doc.createdBy || null,
+    createdByName: doc.createdByName || null,
+    pendingRevision: doc.pendingRevision
+      ? {
+          submittedBy: doc.pendingRevision.submittedByName || null,
+          submittedAt: iso(doc.pendingRevision.submittedAt),
+        }
+      : null,
   };
 }
 
@@ -286,12 +303,31 @@ function toGallery(value) {
     .map((item) => ({ url: item.url, caption: typeof item.caption === 'string' ? item.caption : '' }));
 }
 
+function toRevision(doc) {
+  const rev = doc.pendingRevision;
+  if (!rev) return null;
+  return {
+    title: rev.title,
+    slug: rev.slug,
+    summary: rev.summary,
+    content: rev.content || '',
+    category: rev.category,
+    author: rev.author,
+    image: rev.image || '',
+    gallery: toGallery(rev.gallery),
+    tags: rev.tags || [],
+    submittedBy: rev.submittedByName || null,
+    submittedAt: iso(rev.submittedAt),
+  };
+}
+
 function toFullArticle(doc) {
   return {
     ...toListItem(doc),
     content: doc.content || '',
     gallery: toGallery(doc.gallery),
     createdAt: iso(doc.createdAt),
+    pendingRevision: toRevision(doc),
   };
 }
 
@@ -380,7 +416,11 @@ async function listCategories() {
   return ordered.map((name) => ({ name, count: counts.get(name) || 0 }));
 }
 
-async function status() {
+function reviewFilter(scope = {}) {
+  return { ...scope, $or: [{ status: 'pending' }, { pendingRevision: { $ne: null } }] };
+}
+
+async function status(ctx = {}) {
   const base = {
     uri: displayHost(config.serverUri),
     serverUri: config.serverUri,
@@ -393,21 +433,25 @@ async function status() {
     const conn = requireDb();
     await conn.command({ ping: 1 });
     const col = conn.collection(ARTICLE_COLUMNS);
-    const [articles, categories, featured] = await Promise.all([
-      col.countDocuments(),
-      col.distinct('category'),
-      col.countDocuments({ featured: true }),
+    const scope = ctx.role === 'admin' ? {} : { createdBy: ctx.id };
+    const [articles, categories, featured, pending] = await Promise.all([
+      col.countDocuments(scope),
+      col.distinct('category', scope),
+      col.countDocuments({ ...scope, featured: true }),
+      col.countDocuments(reviewFilter(scope)),
     ]);
-    return { connected: true, ...base, articles, categories: categories.filter(Boolean).length, featured };
+    return { connected: true, ...base, articles, categories: categories.filter(Boolean).length, featured, pending };
   } catch (err) {
     return { connected: false, ...base, error: lastDbError || err.message };
   }
 }
 
-async function bootstrap() {
-  const st = await status();
+async function bootstrap(ctx) {
+  const st = await status(ctx);
   const categories = st.connected ? await listCategories() : CATEGORIES.map((name) => ({ name, count: 0 }));
-  return { status: st, categories, settings: settingsPayload() };
+  const payload = { status: st, categories, user: ctx };
+  if (ctx.role === 'admin') payload.settings = settingsPayload();
+  return payload;
 }
 
 // ---------- IPC ----------
@@ -431,61 +475,130 @@ function authHandler(fn) {
   };
 }
 
-function guard(fn) {
+function authRequired(error = 'Authentication required. Sign in to continue.') {
+  return { ok: false, error, code: 'AUTH_REQUIRED' };
+}
+
+function clearSession() {
+  session.authed = false;
+  session.userId = null;
+  session.username = '';
+  session.role = '';
+  session.lastActivity = 0;
+}
+
+// Re-checks the signed-in user against the database on every call so role changes,
+// deactivation and deletion take effect immediately. Passes { id, username, role } to fn.
+function guard(fn, { role } = {}) {
   return async (event, ...args) => {
     if (!isTrustedSender(event)) return { ok: false, error: 'Unauthorized request.' };
-    if (!session.authed) {
-      return { ok: false, error: 'Authentication required. Sign in to continue.', code: 'AUTH_REQUIRED' };
-    }
+    if (!session.authed) return authRequired();
     if (Date.now() - session.lastActivity > SESSION_IDLE_MS) {
-      session.authed = false;
-      return { ok: false, error: 'Session locked after inactivity. Sign in again.', code: 'AUTH_REQUIRED' };
+      clearSession();
+      return authRequired('Session locked after inactivity. Sign in again.');
+    }
+    let doc;
+    try {
+      doc = await users.findById(session.userId);
+    } catch (err) {
+      return { ok: false, error: err.message || 'Database is not connected.' };
+    }
+    if (!doc || doc.active === false) {
+      clearSession();
+      return authRequired('Your session is no longer valid. Sign in again.');
+    }
+    session.username = doc.username;
+    session.role = doc.role === 'admin' ? 'admin' : 'user';
+    if (role === 'admin' && session.role !== 'admin') {
+      return { ok: false, error: 'Administrator permission is required for this action.', code: 'FORBIDDEN' };
     }
     session.lastActivity = Date.now();
-    return wrap(() => fn(...args));
+    return wrap(() => fn({ id: String(doc._id), username: doc.username, role: session.role }, ...args));
   };
 }
 
+const adminOnly = (fn) => guard(fn, { role: 'admin' });
+
 function unlock(user) {
   session.authed = true;
+  session.userId = user.id;
+  session.username = user.username;
+  session.role = user.role === 'admin' ? 'admin' : 'user';
   session.lastActivity = Date.now();
-  return { user, ...auth.status(), authed: true };
+  return { user, authed: true };
+}
+
+function sessionUser() {
+  return { id: session.userId, username: session.username, role: session.role };
+}
+
+async function authStatusPayload() {
+  const payload = { authed: false, user: null, siteUrl: SITE_URL, needsSetup: false, dbConnected: false, dbError: '' };
+  try {
+    requireDb();
+    await db.command({ ping: 1 });
+    payload.dbConnected = true;
+    payload.needsSetup = (await users.countUsers()) === 0;
+  } catch (err) {
+    payload.dbError = lastDbError || err.message || 'Database is unavailable.';
+  }
+  if (session.authed && payload.dbConnected) {
+    payload.authed = true;
+    payload.user = sessionUser();
+  } else if (session.authed) {
+    clearSession();
+  }
+  return payload;
+}
+
+function assertCanAccessArticle(ctx, doc) {
+  if (ctx.role !== 'admin' && doc.createdBy !== ctx.id) {
+    throw new Error('You do not have permission to access this article.');
+  }
+}
+
+function cleanReviewReason(reason) {
+  return typeof reason === 'string' ? reason.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
 }
 
 function registerIpc() {
-  ipcMain.handle('admin:auth:status', authHandler(() => ({ ...auth.status(), authed: session.authed, siteUrl: SITE_URL })));
+  ipcMain.handle('admin:auth:status', authHandler(() => authStatusPayload()));
+
+  ipcMain.handle('admin:auth:reconnect', authHandler(async () => {
+    await connectDB();
+    return authStatusPayload();
+  }));
 
   ipcMain.handle('admin:auth:setup', authHandler(async (payload) => {
-    const user = await auth.setup(payload);
-    return unlock(user);
+    if (!db) throw new Error(lastDbError || 'Database is not connected. Check MONGODB_URI in server/.env.');
+    return unlock(await users.setup(payload));
   }));
 
   ipcMain.handle('admin:auth:login', authHandler(async (payload) => {
-    const user = await auth.login(payload);
-    return unlock(user);
+    if (!db) throw new Error(lastDbError || 'Database is not connected. Check MONGODB_URI in server/.env.');
+    return unlock(await users.login(payload));
   }));
 
   ipcMain.handle('admin:auth:lock', authHandler(() => {
-    session.authed = false;
-    session.lastActivity = 0;
+    clearSession();
     return { locked: true };
   }));
 
-  ipcMain.handle('admin:auth:changePassword', guard(async (payload) => {
-    const user = await auth.changePassword(payload);
-    return { user: { username: user.username } };
+  ipcMain.handle('admin:auth:changePassword', guard(async (ctx, payload) => {
+    const user = await users.changePassword(ctx.id, payload);
+    return { user: { id: user.id, username: user.username, role: user.role } };
   }));
 
-  ipcMain.handle('admin:bootstrap', guard(() => bootstrap()));
+  ipcMain.handle('admin:bootstrap', guard((ctx) => bootstrap(ctx)));
 
-  ipcMain.handle('admin:reconnect', guard(async () => {
+  ipcMain.handle('admin:reconnect', adminOnly(async (ctx) => {
     await connectDB();
-    return bootstrap();
+    return bootstrap(ctx);
   }));
 
-  ipcMain.handle('admin:settings:get', guard(async () => settingsPayload()));
+  ipcMain.handle('admin:settings:get', adminOnly(async () => settingsPayload()));
 
-  ipcMain.handle('admin:settings:test', guard(async (payload) => {
+  ipcMain.handle('admin:settings:test', adminOnly(async (ctx, payload) => {
     const target = normalizeTarget({ uri: payload?.uri, database: payload?.database });
     let testClient = null;
     try {
@@ -525,9 +638,10 @@ function registerIpc() {
     }
   }));
 
-  ipcMain.handle('admin:settings:save', guard(async (payload) => {
+  ipcMain.handle('admin:settings:save', adminOnly(async (ctx, payload) => {
     const target = normalizeTarget({ uri: payload?.uri, database: payload?.database });
     const syncServerEnv = payload?.syncServerEnv !== false;
+    const switched = target.serverUri !== config.serverUri || target.database !== config.database;
     await connectTo(target);
     config = { ...target, syncServerEnv };
     configSource = 'file';
@@ -537,12 +651,18 @@ function registerIpc() {
       writeEnvUri(config);
       envUpdated = true;
     }
-    const bs = await bootstrap();
+    if (switched) {
+      // Accounts live in the database, so a different database needs a fresh sign-in.
+      clearSession();
+      return { reloginRequired: true, database: config.database, envUpdated };
+    }
+    const bs = await bootstrap(ctx);
     return { ...bs, envUpdated };
   }));
 
-  ipcMain.handle('admin:settings:reset', guard(async () => {
+  ipcMain.handle('admin:settings:reset', adminOnly(async (ctx) => {
     const target = { serverUri: DEFAULT_SERVER_URI, database: DEFAULT_DB_NAME };
+    const switched = target.serverUri !== config.serverUri || target.database !== config.database;
     await connectTo(target);
     const keepSync = config.syncServerEnv !== false;
     config = { ...target, syncServerEnv: keepSync };
@@ -557,107 +677,160 @@ function registerIpc() {
       writeEnvUri(config);
       envUpdated = true;
     }
-    const bs = await bootstrap();
+    if (switched) {
+      clearSession();
+      return { reloginRequired: true, database: config.database, envUpdated };
+    }
+    const bs = await bootstrap(ctx);
     return { ...bs, envUpdated };
   }));
 
-  ipcMain.handle('admin:db:overview', guard(async () => {
-      const conn = requireDb();
-      const [stats, dbList, categories, featured, colls] = await Promise.all([
-        conn.command({ dbStats: 1 }).catch(() => null),
-        client
-          .db('admin')
-          .admin()
-          .listDatabases()
-          .then((r) =>
-            r.databases
-              .filter((d) => !['admin', 'local', 'config'].includes(d.name))
-              .map((d) => ({ name: d.name, sizeOnDisk: d.sizeOnDisk || 0, empty: Boolean(d.empty) }))
-              .sort((a, b) => b.sizeOnDisk - a.sizeOnDisk)
-          )
-          .catch(() => []),
-        listCategories(),
-        conn.collection(ARTICLE_COLUMNS).countDocuments({ featured: true }),
-        conn.listCollections({}, { nameOnly: true }).toArray().catch(() => []),
-      ]);
-      // listDatabases omits empty databases, so always show the active one.
-      if (!dbList.some((d) => d.name === config.database)) {
-        dbList.unshift({ name: config.database, sizeOnDisk: 0, empty: true });
-      }
-      // dbStats.objects stays 0 until WiredTiger's next checkpoint, so count documents directly.
-      const documents = (
-        await Promise.all(
-          colls
-            .filter((entry) => entry.type !== 'view')
-            .map((entry) => conn.collection(entry.name).estimatedDocumentCount().catch(() => 0))
+  ipcMain.handle('admin:db:overview', adminOnly(async () => {
+    const conn = requireDb();
+    const [stats, dbList, categories, featured, colls] = await Promise.all([
+      conn.command({ dbStats: 1 }).catch(() => null),
+      client
+        .db('admin')
+        .admin()
+        .listDatabases()
+        .then((r) =>
+          r.databases
+            .filter((d) => !['admin', 'local', 'config'].includes(d.name))
+            .map((d) => ({ name: d.name, sizeOnDisk: d.sizeOnDisk || 0, empty: Boolean(d.empty) }))
+            .sort((a, b) => b.sizeOnDisk - a.sizeOnDisk)
         )
-      ).reduce((sum, n) => sum + n, 0);
-      return {
-        currentDatabase: config.database,
-        serverHost: displayHost(config.serverUri),
-        stats: stats
-          ? {
-              collections: stats.collections || 0,
-              objects: documents,
-              dataSize: stats.dataSize || 0,
-              storageSize: stats.storageSize || 0,
-              indexes: stats.indexes || 0,
-              indexSize: stats.indexSize || 0,
-            }
-          : null,
-        databases: dbList,
-        categories,
-        featured,
-      };
+        .catch(() => []),
+      listCategories(),
+      conn.collection(ARTICLE_COLUMNS).countDocuments({ featured: true }),
+      conn.listCollections({}, { nameOnly: true }).toArray().catch(() => []),
+    ]);
+    // listDatabases omits empty databases, so always show the active one.
+    if (!dbList.some((d) => d.name === config.database)) {
+      dbList.unshift({ name: config.database, sizeOnDisk: 0, empty: true });
+    }
+    // dbStats.objects stays 0 until WiredTiger's next checkpoint, so count documents directly.
+    const documents = (
+      await Promise.all(
+        colls
+          .filter((entry) => entry.type !== 'view')
+          .map((entry) => conn.collection(entry.name).estimatedDocumentCount().catch(() => 0))
+      )
+    ).reduce((sum, n) => sum + n, 0);
+    return {
+      currentDatabase: config.database,
+      serverHost: displayHost(config.serverUri),
+      stats: stats
+        ? {
+            collections: stats.collections || 0,
+            objects: documents,
+            dataSize: stats.dataSize || 0,
+            storageSize: stats.storageSize || 0,
+            indexes: stats.indexes || 0,
+            indexSize: stats.indexSize || 0,
+          }
+        : null,
+      databases: dbList,
+      categories,
+      featured,
+    };
   }));
 
-  ipcMain.handle('admin:list', guard(async (params) => {
-      const { q = '', category = '', sort = 'latest', page = 1, limit = 8 } = params || {};
-      const col = requireDb().collection(ARTICLE_COLUMNS);
-      const filter = {};
-      if (category) filter.category = String(category);
+  // ---------- articles ----------
 
-      const term = String(q).trim();
-      if (term) {
-        const rx = new RegExp(escapeRegex(term), 'i');
-        filter.$or = [{ title: rx }, { summary: rx }, { author: rx }, { tags: rx }, { slug: rx }];
+  ipcMain.handle('admin:list', guard(async (ctx, params) => {
+    const { q = '', category = '', sort = 'latest', page = 1, limit = 8, status: statusFilter = '' } = params || {};
+    const col = requireDb().collection(ARTICLE_COLUMNS);
+    const clauses = [];
+    if (ctx.role !== 'admin') clauses.push({ createdBy: ctx.id });
+    if (category) clauses.push({ category: String(category) });
+
+    const st = String(statusFilter || '');
+    if (st === 'pending') clauses.push({ status: 'pending' });
+    else if (st === 'rejected') clauses.push({ status: 'rejected' });
+    else if (st === 'published') clauses.push({ status: { $nin: REVIEW_STATUSES } });
+    else if (st === 'needs_review') clauses.push({ $or: [{ status: 'pending' }, { pendingRevision: { $ne: null } }] });
+
+    const term = String(q).trim();
+    if (term) {
+      const rx = new RegExp(escapeRegex(term), 'i');
+      clauses.push({ $or: [{ title: rx }, { summary: rx }, { author: rx }, { tags: rx }, { slug: rx }] });
+    }
+    const filter = clauses.length ? { $and: clauses } : {};
+
+    const sortMap = {
+      latest: { publishedAt: -1 },
+      oldest: { publishedAt: 1 },
+      updated: { updatedAt: -1 },
+      popular: { views: -1 },
+      title: { title: 1 },
+    };
+    const perPage = Math.min(Math.max(Number(limit) || 8, 1), 50);
+    const total = await col.countDocuments(filter);
+    const pages = Math.max(Math.ceil(total / perPage), 1);
+    const current = Math.min(Math.max(Number(page) || 1, 1), pages);
+    const docs = await col
+      .find(filter, { projection: { content: 0, 'pendingRevision.content': 0, 'pendingRevision.gallery': 0 } })
+      .sort(sortMap[sort] || sortMap.latest)
+      .skip((current - 1) * perPage)
+      .limit(perPage)
+      .toArray();
+
+    return { items: docs.map(toListItem), total, page: current, pages, perPage };
+  }));
+
+  ipcMain.handle('admin:get', guard(async (ctx, id) => {
+    const doc = await requireDb().collection(ARTICLE_COLUMNS).findOne({ _id: parseId(id) });
+    if (!doc) throw new Error('Article not found.');
+    assertCanAccessArticle(ctx, doc);
+    return toFullArticle(doc);
+  }));
+
+  ipcMain.handle('admin:save', guard(async (ctx, payload) => {
+    const col = requireDb().collection(ARTICLE_COLUMNS);
+    const id = payload?.id ? parseId(payload.id) : null;
+    const v = validateArticle(payload?.article);
+    const now = new Date();
+    const isAdmin = ctx.role === 'admin';
+
+    if (id) {
+      const existing = await col.findOne({ _id: id });
+      if (!existing) throw new Error('Article not found.');
+      assertCanAccessArticle(ctx, existing);
+
+      let slug = existing.slug;
+      if (v.slugInput) {
+        const desired = slugify(v.slugInput);
+        if (desired && desired !== existing.slug) slug = await uniqueSlug(col, desired, id);
       }
 
-      const sortMap = {
-        latest: { publishedAt: -1 },
-        oldest: { publishedAt: 1 },
-        updated: { updatedAt: -1 },
-        popular: { views: -1 },
-        title: { title: 1 },
-      };
-      const perPage = Math.min(Math.max(Number(limit) || 8, 1), 50);
-      const total = await col.countDocuments(filter);
-      const pages = Math.max(Math.ceil(total / perPage), 1);
-      const current = Math.min(Math.max(Number(page) || 1, 1), pages);
-      const docs = await col
-        .find(filter, { projection: { content: 0 } })
-        .sort(sortMap[sort] || sortMap.latest)
-        .skip((current - 1) * perPage)
-        .limit(perPage)
-        .toArray();
+      if (isAdmin) {
+        const fields = {
+          title: v.title,
+          slug,
+          summary: v.summary,
+          content: v.content,
+          category: v.category,
+          author: v.author,
+          image: v.image,
+          gallery: v.gallery,
+          tags: v.tags,
+          featured: v.featured,
+          publishedAt: v.publishedAt,
+          updatedAt: now,
+          updatedBy: ctx.id,
+          updatedByName: ctx.username,
+        };
+        if (!REVIEW_STATUSES.includes(existing.status)) fields.rejectionReason = '';
+        const update = { $set: fields };
+        // An administrator saving directly settles any queued writer revision.
+        if (existing.pendingRevision) update.$unset = { pendingRevision: '' };
+        await col.updateOne({ _id: id }, update);
+        return toFullArticle(await col.findOne({ _id: id }));
+      }
 
-      return { items: docs.map(toListItem), total, page: current, pages, perPage };
-  }));
-
-  ipcMain.handle('admin:get', guard(async (id) => {
-      const doc = await requireDb().collection(ARTICLE_COLUMNS).findOne({ _id: parseId(id) });
-      if (!doc) throw new Error('Article not found.');
-      return toFullArticle(doc);
-  }));
-
-  ipcMain.handle('admin:save', guard(async (payload) => {
-      const col = requireDb().collection(ARTICLE_COLUMNS);
-      const id = payload?.id ? parseId(payload.id) : null;
-      const v = validateArticle(payload?.article);
-      const now = new Date();
-
-      const fields = {
+      const baseFields = {
         title: v.title,
+        slug,
         summary: v.summary,
         content: v.content,
         category: v.category,
@@ -665,60 +838,169 @@ function registerIpc() {
         image: v.image,
         gallery: v.gallery,
         tags: v.tags,
-        featured: v.featured,
-        publishedAt: v.publishedAt,
-        updatedAt: now,
       };
 
-      if (id) {
-        const existing = await col.findOne({ _id: id });
-        if (!existing) throw new Error('Article not found.');
-        let slug = existing.slug;
-        if (v.slugInput) {
-          const desired = slugify(v.slugInput);
-          if (desired && desired !== existing.slug) slug = await uniqueSlug(col, desired, id);
-        }
-        fields.slug = slug;
-        await col.updateOne({ _id: id }, { $set: fields });
-        const updated = await col.findOne({ _id: id });
-        return toFullArticle(updated);
+      if (articleStatus(existing) === 'published') {
+        // Keep the live article untouched and queue the edits for administrator approval.
+        await col.updateOne(
+          { _id: id },
+          {
+            $set: {
+              pendingRevision: {
+                ...baseFields,
+                submittedBy: ctx.id,
+                submittedByName: ctx.username,
+                submittedAt: now,
+              },
+              rejectionReason: '',
+              reviewedBy: null,
+              reviewedAt: null,
+            },
+          }
+        );
+        return toFullArticle(await col.findOne({ _id: id }));
       }
 
-      const base = slugify(v.slugInput || v.title) || `article-${now.getTime().toString(36)}`;
-      const slug = await uniqueSlug(col, base, null);
-      const doc = {
-        title: fields.title,
-        slug,
-        summary: fields.summary,
-        content: fields.content,
-        category: fields.category,
-        author: fields.author,
-        image: fields.image,
-        gallery: fields.gallery,
-        tags: fields.tags,
-        views: 0,
-        featured: fields.featured,
-        publishedAt: fields.publishedAt,
-        createdAt: now,
-        updatedAt: now,
-        __v: 0,
-      };
-      const res = await col.insertOne(doc);
-      return toFullArticle({ ...doc, _id: res.insertedId });
+      // Writer's own pending or rejected draft: update it and resubmit for approval.
+      await col.updateOne(
+        { _id: id },
+        {
+          $set: {
+            ...baseFields,
+            status: 'pending',
+            submittedBy: ctx.id,
+            submittedByName: ctx.username,
+            submittedAt: now,
+            reviewedBy: null,
+            reviewedAt: null,
+            rejectionReason: '',
+            updatedAt: now,
+            updatedBy: ctx.id,
+            updatedByName: ctx.username,
+          },
+        }
+      );
+      return toFullArticle(await col.findOne({ _id: id }));
+    }
+
+    const base = slugify(v.slugInput || v.title) || `article-${now.getTime().toString(36)}`;
+    const slug = await uniqueSlug(col, base, null);
+    const doc = {
+      title: v.title,
+      slug,
+      summary: v.summary,
+      content: v.content,
+      category: v.category,
+      author: v.author,
+      image: v.image,
+      gallery: v.gallery,
+      tags: v.tags,
+      views: 0,
+      featured: isAdmin ? v.featured : false,
+      publishedAt: isAdmin ? v.publishedAt : now,
+      status: isAdmin ? 'published' : 'pending',
+      submittedBy: ctx.id,
+      submittedByName: ctx.username,
+      submittedAt: now,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: ctx.id,
+      createdByName: ctx.username,
+      updatedBy: ctx.id,
+      updatedByName: ctx.username,
+      __v: 0,
+    };
+    const res = await col.insertOne(doc);
+    return toFullArticle({ ...doc, _id: res.insertedId });
   }));
 
-  ipcMain.handle('admin:delete', guard(async (id) => {
-      const _id = parseId(id);
-      const res = await requireDb().collection(ARTICLE_COLUMNS).deleteOne({ _id });
-      if (!res.deletedCount) throw new Error('Article not found.');
-      return { id };
+  ipcMain.handle('admin:approve', adminOnly(async (ctx, id) => {
+    const col = requireDb().collection(ARTICLE_COLUMNS);
+    const _id = parseId(id);
+    const doc = await col.findOne({ _id });
+    if (!doc) throw new Error('Article not found.');
+    const now = new Date();
+    const reviewFields = { reviewedBy: ctx.username, reviewedAt: now, rejectionReason: '', updatedAt: now };
+
+    if (REVIEW_STATUSES.includes(doc.status)) {
+      await col.updateOne({ _id }, { $set: { ...reviewFields, status: 'published' } });
+    } else if (doc.pendingRevision) {
+      const rev = doc.pendingRevision;
+      let slug = doc.slug;
+      if (rev.slug && rev.slug !== doc.slug) slug = await uniqueSlug(col, rev.slug, _id);
+      await col.updateOne(
+        { _id },
+        {
+          $set: {
+            title: rev.title,
+            slug,
+            summary: rev.summary,
+            content: rev.content,
+            category: rev.category,
+            author: rev.author,
+            image: rev.image || '',
+            gallery: toGallery(rev.gallery),
+            tags: rev.tags || [],
+            ...reviewFields,
+            status: 'published',
+            updatedBy: rev.submittedBy || ctx.id,
+            updatedByName: rev.submittedByName || ctx.username,
+          },
+          $unset: { pendingRevision: '' },
+        }
+      );
+    } else {
+      throw new Error('This article has no pending changes to approve.');
+    }
+    return toFullArticle(await col.findOne({ _id }));
   }));
 
-  ipcMain.handle('admin:openExternal', guard(async (url) => {
-      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('Only http(s) links can be opened.');
-      await shell.openExternal(url);
-      return { opened: url };
+  ipcMain.handle('admin:reject', adminOnly(async (ctx, payload) => {
+    const col = requireDb().collection(ARTICLE_COLUMNS);
+    const _id = parseId(payload?.id);
+    const reason = cleanReviewReason(payload?.reason) || 'Rejected by administrator.';
+    const doc = await col.findOne({ _id });
+    if (!doc) throw new Error('Article not found.');
+    const now = new Date();
+    const reviewFields = { reviewedBy: ctx.username, reviewedAt: now, rejectionReason: reason, updatedAt: now };
+
+    if (REVIEW_STATUSES.includes(doc.status)) {
+      await col.updateOne({ _id }, { $set: { ...reviewFields, status: 'rejected' } });
+    } else if (doc.pendingRevision) {
+      await col.updateOne({ _id }, { $set: reviewFields, $unset: { pendingRevision: '' } });
+    } else {
+      throw new Error('This article has no pending changes to reject.');
+    }
+    return toFullArticle(await col.findOne({ _id }));
   }));
+
+  ipcMain.handle('admin:delete', adminOnly(async (ctx, id) => {
+    const _id = parseId(id);
+    const res = await requireDb().collection(ARTICLE_COLUMNS).deleteOne({ _id });
+    if (!res.deletedCount) throw new Error('Article not found.');
+    return { id };
+  }));
+
+  ipcMain.handle('admin:openExternal', guard(async (ctx, url) => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('Only http(s) links can be opened.');
+    await shell.openExternal(url);
+    return { opened: url };
+  }));
+
+  // ---------- users (administrators only) ----------
+
+  ipcMain.handle('admin:users:list', adminOnly(async () => ({
+    items: await users.list(),
+    currentId: session.userId,
+  })));
+
+  ipcMain.handle('admin:users:create', adminOnly(async (ctx, payload) => users.create(ctx, payload)));
+
+  ipcMain.handle('admin:users:update', adminOnly(async (ctx, payload) => users.update(ctx.id, payload)));
+
+  ipcMain.handle('admin:users:resetPassword', adminOnly(async (ctx, payload) => users.resetPassword(ctx, payload)));
+
+  ipcMain.handle('admin:users:delete', adminOnly(async (ctx, id) => users.remove(ctx.id, id)));
 }
 
 // ---------- window / lifecycle ----------
@@ -766,7 +1048,6 @@ function createWindow() {
 
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
-  auth = createAuth({ filePath: authFile() });
   registerIpc();
   initConfig();
   await connectDB();

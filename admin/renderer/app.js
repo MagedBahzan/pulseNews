@@ -2,10 +2,24 @@ const root = document.getElementById('app');
 const toastsRoot = document.getElementById('toasts');
 const modalRoot = document.getElementById('modal-root');
 
-const NAV_ITEMS = [
+const ADMIN_NAV_ITEMS = [
   { key: 'list', label: 'Articles', icon: 'list' },
   { key: 'new', label: 'New article', icon: 'plus' },
+  { key: 'users', label: 'Users', icon: 'users' },
   { key: 'database', label: 'Database', icon: 'database' },
+];
+
+const USER_NAV_ITEMS = [
+  { key: 'list', label: 'My articles', icon: 'list' },
+  { key: 'new', label: 'Write article', icon: 'plus' },
+];
+
+const STATUS_FILTERS = [
+  ['', 'All statuses'],
+  ['needs_review', 'Needing review'],
+  ['published', 'Published'],
+  ['pending', 'Pending approval'],
+  ['rejected', 'Rejected'],
 ];
 
 const SORTS = [
@@ -41,6 +55,7 @@ const WEAK_PASSWORDS = new Set([
 const state = {
   view: 'list',
   username: '',
+  user: null,
   siteUrl: DEFAULT_SITE_URL,
   status: null,
   settings: null,
@@ -48,15 +63,30 @@ const state = {
   dbResult: null,
   booting: true,
   categories: [],
-  filters: { q: '', category: '', sort: 'latest', page: 1 },
+  filters: { q: '', category: '', sort: 'latest', status: '', page: 1 },
   list: null,
   listLoading: false,
   listError: '',
   editor: null,
   saving: false,
+  users: null,
+  usersLoading: false,
+  usersError: '',
+  currentUserId: '',
 };
 
 const els = {};
+
+const isAdmin = () => state.user?.role === 'admin';
+
+// Returns false (and reloads to the sign-in screen) when the main process rejected the session.
+function ensureSession(res) {
+  if (res && res.code === 'AUTH_REQUIRED') {
+    location.reload();
+    return false;
+  }
+  return true;
+}
 
 // ---------- tiny DOM helpers ----------
 
@@ -92,6 +122,7 @@ function svgIcon(name, size = 18) {
     search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20 20l-3.5-3.5'],
     external: ['M14 4h6v6', 'M20 4l-9 9', 'M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4'],
     doc: ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5', 'M9 13h6', 'M9 17h6'],
+    users: ['M16 20v-1.5a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20', 'M9 10.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z', 'M22 20v-1.5a4 4 0 0 0-3-3.9', 'M16 3.6a3.5 3.5 0 0 1 0 6.9'],
     alert: ['M12 8v5', 'M12 17h.01', 'M10.3 4.2L2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z'],
     database: [
       'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z',
@@ -422,9 +453,71 @@ function passwordStrength(password) {
   return Math.min(score, 3);
 }
 
+function renderDbErrorScreen(info) {
+  stopIdleTimer();
+  root.textContent = '';
+  const errEl = h(
+    'div',
+    { class: 'auth-error', id: 'auth-error', role: 'alert' },
+    info.dbError || 'Could not connect to the database.'
+  );
+  const retryBtn = h('button', { class: 'btn btn-primary auth-submit', type: 'button', id: 'auth-retry' }, 'Retry connection');
+  retryBtn.addEventListener('click', async () => {
+    errEl.textContent = '';
+    retryBtn.disabled = true;
+    retryBtn.textContent = 'Connecting…';
+    let res;
+    try {
+      res = await window.admin.authReconnect();
+    } catch {
+      res = { ok: false, error: 'Could not reach the application service.' };
+    }
+    if (res.ok && res.data.dbConnected) {
+      renderAuth(res.data);
+      return;
+    }
+    retryBtn.disabled = false;
+    retryBtn.textContent = 'Retry connection';
+    errEl.textContent = (res.ok ? res.data.dbError : res.error) || 'Database is still unavailable.';
+  });
+  root.appendChild(
+    h(
+      'div',
+      { class: 'auth-screen' },
+      h(
+        'div',
+        { class: 'auth-panel auth-panel-single' },
+        h(
+          'div',
+          { class: 'auth-card' },
+          h('h2', { class: 'auth-title' }, 'Database unavailable'),
+          h(
+            'p',
+            { class: 'auth-sub' },
+            'Accounts and articles are stored in MongoDB. Make sure the database server is running, then retry.'
+          ),
+          errEl,
+          retryBtn,
+          h(
+            'p',
+            { class: 'auth-foot' },
+            h('span', { class: 'auth-foot-dot', 'aria-hidden': 'true' }),
+            'Local MongoDB runs on port 27018 · connection is set in server/.env'
+          )
+        )
+      )
+    )
+  );
+  retryBtn.focus();
+}
+
 function renderAuth(info = {}) {
   stopIdleTimer();
   root.textContent = '';
+  if (info.dbConnected === false) {
+    renderDbErrorScreen(info);
+    return;
+  }
   const needsSetup = Boolean(info.needsSetup);
   const levelLabels = ['', 'Weak', 'Good', 'Strong'];
 
@@ -545,6 +638,7 @@ function renderAuth(info = {}) {
       return;
     }
 
+    state.user = res.data?.user || null;
     state.username = res.data?.user?.username || username;
     root.textContent = '';
     bootApp();
@@ -559,8 +653,8 @@ function renderAuth(info = {}) {
   );
 
   const points = [
-    'Password stored only as a salted scrypt hash',
-    'All admin actions locked until you sign in',
+    'Passwords stored in the database as salted scrypt hashes',
+    'Administrators manage users, roles and article approvals',
     'Auto-locks after 15 minutes of inactivity',
   ];
 
@@ -584,8 +678,8 @@ function renderAuth(info = {}) {
           'p',
           { class: 'auth-side-text' },
           needsSetup
-            ? 'Create the administrator account for this desktop app. It stays on this computer only.'
-            : 'Sign in with your local administrator account to manage articles and the database.'
+            ? 'Create the first administrator account for this newsroom. It is saved in the database with a hashed password.'
+            : 'Sign in with your account. Administrators manage articles, users and the database; writers submit articles for approval.'
         )
       ),
       h('ul', { class: 'auth-points' }, points.map((text) => h('li', {}, h('span', { class: 'auth-point-dot', 'aria-hidden': 'true' }), text)))
@@ -598,7 +692,7 @@ function renderAuth(info = {}) {
         'p',
         { class: 'auth-sub' },
         needsSetup
-          ? 'Choose a username and a strong password. There is no password reset — keep it safe.'
+          ? 'Choose a username and a strong password for the administrator. You can add writers and other administrators later from the Users page.'
           : info.username
             ? `Account: ${info.username}`
             : 'Enter your credentials to unlock the studio.'
@@ -608,7 +702,7 @@ function renderAuth(info = {}) {
         'p',
         { class: 'auth-foot' },
         h('span', { class: 'auth-foot-dot', 'aria-hidden': 'true' }),
-        needsSetup ? 'Credentials never leave this device' : 'Protected workspace · NewsPulse Studio'
+        needsSetup ? 'Stored in your database · hashed with scrypt' : 'Protected workspace · NewsPulse Studio'
       )
     )
   );
@@ -775,7 +869,7 @@ function renderAccount() {
         'div',
         { class: 'account-meta' },
         h('div', { class: 'account-name', id: 'account-name', title: username }, username),
-        h('div', { class: 'account-role' }, 'Administrator')
+        h('div', { class: 'account-role' }, isAdmin() ? 'Administrator' : 'User · Writer')
       )
     )
   );
@@ -793,7 +887,8 @@ function renderAccount() {
 
 function buildShell() {
   root.textContent = '';
-  const navButtons = NAV_ITEMS.map((item) =>
+  const navItems = isAdmin() ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
+  const navButtons = navItems.map((item) =>
     h(
       'button',
       { class: 'nav-item', type: 'button', dataset: { nav: item.key }, onClick: () => onNav(item.key) },
@@ -804,7 +899,7 @@ function buildShell() {
   );
 
   els.navButtons = navButtons;
-  els.dbCard = h('div', { class: 'db-card', id: 'db-card' });
+  els.dbCard = isAdmin() ? h('div', { class: 'db-card', id: 'db-card' }) : null;
   els.accountCard = h('div', { class: 'account-card', id: 'account-card' });
   els.viewRoot = h('div', { class: 'view-root' });
   els.main = h('main', { class: 'main' }, els.viewRoot);
@@ -847,6 +942,7 @@ function renderSidebarActive() {
     let active = false;
     if (key === 'list') active = state.view === 'list';
     else if (key === 'new') active = state.view === 'editor' && !state.editor?.id;
+    else if (key === 'users') active = state.view === 'users';
     else if (key === 'database') active = state.view === 'database';
     btn.classList.toggle('active', active);
   }
@@ -860,10 +956,14 @@ async function openSite(url) {
 // ---------- status ----------
 
 function renderStatus() {
+  const st = state.status;
+  if (st?.connected) {
+    const count = document.getElementById('nav-count');
+    if (count) count.textContent = String(st.articles);
+  }
   const card = els.dbCard;
   if (!card) return;
   card.textContent = '';
-  const st = state.status;
   const manageBtn = () =>
     h('button', { class: 'db-manage', type: 'button', id: 'db-manage', onClick: () => openDatabaseView() }, 'Manage connection →');
 
@@ -907,10 +1007,16 @@ function renderStatus() {
 
 function applyBootstrap(res) {
   state.booting = false;
+  if (!ensureSession(res)) return;
   if (res.ok) {
     state.status = res.data.status;
     state.categories = res.data.categories;
     if (res.data.settings) state.settings = res.data.settings;
+    if (res.data.user) {
+      state.user = res.data.user;
+      state.username = res.data.user.username;
+      renderAccount();
+    }
   } else {
     state.status = { connected: false, error: res.error };
   }
@@ -932,8 +1038,10 @@ function onNav(key) {
     loadList();
   } else if (key === 'new') {
     openEditor(null);
+  } else if (key === 'users') {
+    if (isAdmin()) openUsersView();
   } else if (key === 'database') {
-    openDatabaseView();
+    if (isAdmin()) openDatabaseView();
   }
 }
 
@@ -949,12 +1057,12 @@ function renderListView() {
   const header = h(
     'header',
     { class: 'view-header' },
-    h('div', {}, h('h1', { class: 'view-title' }, 'Articles'), subtitle),
+    h('div', {}, h('h1', { class: 'view-title' }, isAdmin() ? 'Articles' : 'My articles'), subtitle),
     h(
       'button',
       { class: 'btn btn-primary', type: 'button', id: 'new-article-btn', onClick: () => openEditor(null) },
       svgIcon('plus', 16),
-      'New article'
+      isAdmin() ? 'New article' : 'Write article'
     )
   );
 
@@ -1001,11 +1109,23 @@ function renderListView() {
     loadList();
   });
 
+  const statusSelect = h(
+    'select',
+    { class: 'input', id: 'list-status', 'aria-label': 'Filter by status' },
+    STATUS_FILTERS.map(([value, label]) => h('option', { value, selected: value === state.filters.status }, label))
+  );
+  statusSelect.addEventListener('change', () => {
+    state.filters.status = statusSelect.value;
+    state.filters.page = 1;
+    loadList();
+  });
+
   const toolbar = h(
     'div',
     { class: 'toolbar' },
     h('div', { class: 'search-wrap' }, svgIcon('search', 17), searchInput),
     categorySelect,
+    statusSelect,
     sortSelect
   );
 
@@ -1027,6 +1147,8 @@ function updateListSubtitle() {
   const parts = [`${numberFmt.format(total)} article${total === 1 ? '' : 's'}`];
   if (state.filters.q) parts.push(`matching “${state.filters.q}”`);
   if (state.filters.category) parts.push(`in ${state.filters.category}`);
+  const statusLabel = STATUS_FILTERS.find(([value]) => value === state.filters.status)?.[1];
+  if (state.filters.status && statusLabel) parts.push(`· ${statusLabel.toLowerCase()}`);
   els.listSubtitle.textContent = parts.join(' ');
 }
 
@@ -1038,6 +1160,7 @@ async function loadList() {
 
   const res = await window.admin.list({ ...state.filters });
   state.listLoading = false;
+  if (!ensureSession(res)) return;
   if (!res.ok) {
     state.listError = res.error;
     state.list = null;
@@ -1112,14 +1235,16 @@ function renderListBody() {
 
   const list = state.list;
   if (!list || !list.items.length) {
-    const hasFilters = Boolean(state.filters.q || state.filters.category);
+    const hasFilters = Boolean(state.filters.q || state.filters.category || state.filters.status);
     body.appendChild(
       stateBox({
         icon: 'doc',
         title: 'No articles found',
         text: hasFilters
           ? 'Nothing matches your current search and filters. Try clearing them.'
-          : 'The database is empty. Write your first article to get started.',
+          : isAdmin()
+            ? 'The database is empty. Write your first article to get started.'
+            : 'You have not written any articles yet. Start your first one and submit it for approval.',
         actions: hasFilters
           ? [
               h(
@@ -1128,16 +1253,22 @@ function renderListBody() {
                   class: 'btn btn-ghost',
                   type: 'button',
                   onClick: () => {
-                    state.filters = { q: '', category: '', sort: state.filters.sort, page: 1 };
+                    state.filters = { q: '', category: '', sort: state.filters.sort, status: '', page: 1 };
                     renderListView();
                     loadList();
                   },
                 },
                 'Clear filters'
               ),
-              h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) }, 'New article'),
+              h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) }, isAdmin() ? 'New article' : 'Write article'),
             ]
-          : [h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) }, 'New article')],
+          : [
+              h(
+                'button',
+                { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) },
+                isAdmin() ? 'New article' : 'Write article'
+              ),
+            ],
       })
     );
     return;
@@ -1203,10 +1334,51 @@ function buildThumb(item) {
   return box;
 }
 
+function statusBadges(item) {
+  const badges = [];
+  if (item.status === 'pending') badges.push(h('span', { class: 'badge badge-pending' }, 'Pending approval'));
+  else if (item.status === 'rejected') badges.push(h('span', { class: 'badge badge-rejected' }, 'Rejected'));
+  if (item.pendingRevision) badges.push(h('span', { class: 'badge badge-pending' }, 'Changes pending'));
+  else if (item.rejectionReason && (item.status === 'published' || !item.status)) {
+    badges.push(h('span', { class: 'badge badge-rejected' }, 'Changes rejected'));
+  }
+  return badges;
+}
+
 function articleRow(item) {
+  const admin = isAdmin();
+  const live = item.status !== 'pending' && item.status !== 'rejected';
+  const needsReview = item.status === 'pending' || Boolean(item.pendingRevision);
+  const actions = [
+    h('button', { class: 'btn btn-sm btn-ghost', type: 'button', dataset: { action: 'edit' }, onClick: () => openEditor(item.id) }, 'Edit'),
+  ];
+  if (admin && needsReview) {
+    actions.push(h('button', { class: 'btn btn-sm btn-primary', type: 'button', dataset: { action: 'approve' }, onClick: () => approveArticle(item) }, 'Approve'));
+    actions.push(h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', dataset: { action: 'reject' }, onClick: () => rejectArticle(item) }, 'Reject'));
+  }
+  if (live) {
+    actions.push(
+      h(
+        'button',
+        {
+          class: 'btn btn-sm btn-ghost',
+          type: 'button',
+          title: `Open on website (${state.siteUrl})`,
+          dataset: { action: 'view' },
+          onClick: () => openSite(`${state.siteUrl}/article/${encodeURIComponent(item.slug)}`),
+        },
+        'View ↗'
+      )
+    );
+  }
+  if (admin) {
+    actions.push(
+      h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', dataset: { action: 'delete' }, onClick: () => deleteArticle(item) }, 'Delete')
+    );
+  }
   return h(
     'article',
-    { class: 'row', dataset: { id: item.id, slug: item.slug } },
+    { class: 'row', dataset: { id: item.id, slug: item.slug, status: item.status || 'published' } },
     buildThumb(item),
     h(
       'div',
@@ -1221,39 +1393,127 @@ function articleRow(item) {
         'div',
         { class: 'row-meta' },
         h('span', { class: 'badge' }, item.category),
+        statusBadges(item),
         item.featured ? h('span', { class: 'badge badge-featured' }, '★ Featured') : null,
         h('span', {}, item.author),
         h('span', { class: 'dot' }),
         h('span', {}, formatDate(item.publishedAt)),
         h('span', { class: 'dot' }),
-        h('span', {}, `${compactFmt.format(item.views)} views`)
+        h('span', {}, `${compactFmt.format(item.views)} views`),
+        admin && item.submittedBy && item.status !== 'published'
+          ? h('span', { class: 'dot' })
+          : null,
+        admin && item.submittedBy && item.status !== 'published'
+          ? h('span', {}, `submitted by ${item.submittedBy}`)
+          : null
       )
     ),
-    h(
-      'div',
-      { class: 'row-actions' },
-      h('button', { class: 'btn btn-sm btn-ghost', type: 'button', dataset: { action: 'edit' }, onClick: () => openEditor(item.id) }, 'Edit'),
-      h(
-        'button',
-        {
-          class: 'btn btn-sm btn-ghost',
-          type: 'button',
-          title: `Open on website (${state.siteUrl})`,
-          dataset: { action: 'view' },
-          onClick: () => openSite(`${state.siteUrl}/article/${encodeURIComponent(item.slug)}`),
-        },
-        'View ↗'
-      ),
-      h(
-        'button',
-        { class: 'btn btn-sm btn-danger-ghost', type: 'button', dataset: { action: 'delete' }, onClick: () => deleteArticle(item) },
-        'Delete'
-      )
-    )
+    h('div', { class: 'row-actions' }, actions)
   );
 }
 
+function rejectReasonModal({ title, hint }) {
+  return new Promise((resolve) => {
+    const close = (result) => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(null);
+    };
+    const reasonInput = h('textarea', {
+      class: 'input summary-input',
+      id: 'reject-reason',
+      maxlength: '300',
+      placeholder: 'Explain what needs to change (optional)',
+    });
+    const submit = () => close({ reason: reasonInput.value.replace(/\s+/g, ' ').trim() });
+    const form = h(
+      'form',
+      { class: 'modal-form', novalidate: true, onSubmit: (e) => { e.preventDefault(); submit(); } },
+      h('div', { class: 'modal-field' }, h('label', { class: 'field-label', for: 'reject-reason' }, 'Reason (optional)'), reasonInput),
+      h('p', { class: 'field-hint' }, hint || 'The writer sees this message when they open the article.'),
+      h('div', { class: 'modal-error', id: 'reject-error', role: 'alert' })
+    );
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': title,
+        onClick: (e) => {
+          if (e.target === overlay) close(null);
+        },
+      },
+      h(
+        'div',
+        { class: 'modal modal-lg' },
+        h('h3', { class: 'modal-title' }, title),
+        form,
+        h(
+          'div',
+          { class: 'modal-actions' },
+          h('button', { class: 'btn btn-ghost', type: 'button', id: 'reject-cancel', onClick: () => close(null) }, 'Cancel'),
+          h('button', { class: 'btn btn-danger', type: 'button', id: 'reject-confirm', onClick: submit }, 'Reject')
+        )
+      )
+    );
+    document.addEventListener('keydown', onKey);
+    modalRoot.appendChild(overlay);
+    reasonInput.focus();
+  });
+}
+
+async function approveArticle(item, refresh = true) {
+  if (!isAdmin()) return false;
+  const isRevision = Boolean(item.pendingRevision);
+  const restores = item.status === 'rejected';
+  const ok = await confirmModal({
+    title: isRevision ? 'Approve submitted changes?' : restores ? 'Approve and publish again?' : 'Approve and publish?',
+    message: isRevision
+      ? `The submitted changes to “${item.title}” will replace the live article on the website.`
+      : `“${item.title}” will be published on the website.`,
+    confirmLabel: 'Approve',
+  });
+  if (!ok) return false;
+  const res = await window.admin.approve(item.id);
+  if (!ensureSession(res)) return false;
+  if (!res.ok) {
+    toast(res.error, 'error');
+    return false;
+  }
+  toast(isRevision ? 'Changes approved and published' : 'Article approved and published', 'success');
+  await loadBootstrap();
+  if (refresh && state.view === 'list') loadList();
+  return true;
+}
+
+async function rejectArticle(item, refresh = true) {
+  if (!isAdmin()) return false;
+  const isRevision = Boolean(item.pendingRevision);
+  const result = await rejectReasonModal({
+    title: isRevision ? 'Reject submitted changes' : 'Reject article',
+    hint: isRevision
+      ? 'The pending changes are discarded and the live article stays exactly as it is. The writer sees this reason.'
+      : 'The article stays hidden from the website. The writer can edit it and resubmit. The writer sees this reason.',
+  });
+  if (!result) return false;
+  const res = await window.admin.reject({ id: item.id, reason: result.reason });
+  if (!ensureSession(res)) return false;
+  if (!res.ok) {
+    toast(res.error, 'error');
+    return false;
+  }
+  toast(isRevision ? 'Changes rejected — live article kept' : 'Article rejected', 'success');
+  await loadBootstrap();
+  if (refresh && state.view === 'list') loadList();
+  return true;
+}
+
 async function deleteArticle(item) {
+  if (!isAdmin()) return;
   const ok = await confirmModal({
     title: 'Delete this article?',
     message: `“${item.title}” will be permanently removed from the database. This cannot be undone.`,
@@ -1262,6 +1522,7 @@ async function deleteArticle(item) {
   });
   if (!ok) return;
   const res = await window.admin.remove(item.id);
+  if (!ensureSession(res)) return;
   if (!res.ok) {
     toast(res.error, 'error');
     return;
@@ -1269,6 +1530,483 @@ async function deleteArticle(item) {
   toast('Article deleted', 'success');
   await loadBootstrap();
   if (state.view === 'list') loadList();
+}
+
+// ---------- users view (administrators only) ----------
+
+async function openUsersView() {
+  if (!isAdmin()) return;
+  state.view = 'users';
+  renderSidebarActive();
+  renderUsersView();
+  els.main.scrollTop = 0;
+  await loadUsers();
+}
+
+function renderUsersView() {
+  const viewRoot = els.viewRoot;
+  viewRoot.textContent = '';
+  const header = h(
+    'header',
+    { class: 'view-header' },
+    h(
+      'div',
+      {},
+      h('h1', { class: 'view-title' }, 'Users'),
+      h('p', { class: 'view-sub' }, 'Create accounts, change roles and control who can review and publish articles.')
+    ),
+    h(
+      'button',
+      { class: 'btn btn-primary', type: 'button', id: 'add-user-btn', onClick: () => openAddUserModal() },
+      svgIcon('plus', 16),
+      'Add user'
+    )
+  );
+  els.usersBody = h('div', { class: 'users-body', id: 'users-body' });
+  viewRoot.appendChild(header);
+  viewRoot.appendChild(
+    h(
+      'section',
+      { class: 'panel' },
+      h(
+        'div',
+        { class: 'callout' },
+        h('b', {}, 'Roles & permissions'),
+        h(
+          'p',
+          {},
+          'Administrators review and publish submitted articles, edit or delete any article, manage users and change database settings. Users can write new articles and edit only their own articles — every submission, and every change to a published article, needs administrator approval before it appears on the website.'
+        )
+      ),
+      els.usersBody
+    )
+  );
+  renderUsersBody();
+}
+
+function renderUsersBody() {
+  const body = els.usersBody;
+  if (!body) return;
+  body.textContent = '';
+  if (state.usersLoading) {
+    body.appendChild(h('p', { class: 'overview-loading' }, 'Loading users…'));
+    return;
+  }
+  if (state.usersError) {
+    body.appendChild(
+      stateBox({
+        title: 'Could not load users',
+        text: state.usersError,
+        actions: [h('button', { class: 'btn btn-primary', type: 'button', onClick: () => loadUsers() }, 'Try again')],
+      })
+    );
+    return;
+  }
+  const users = state.users || [];
+  if (!users.length) {
+    body.appendChild(h('p', { class: 'overview-loading' }, 'No users yet.'));
+    return;
+  }
+  body.appendChild(
+    h(
+      'div',
+      { class: 'users-table-wrap' },
+      h(
+        'table',
+        { class: 'users-table', id: 'users-table' },
+        h(
+          'thead',
+          {},
+          h('tr', {}, ['User', 'Role', 'Status', 'Last sign-in', 'Actions'].map((label) => h('th', {}, label)))
+        ),
+        h('tbody', { id: 'users-tbody' }, users.map(userRow))
+      )
+    )
+  );
+}
+
+function userRow(user) {
+  const self = user.id === state.currentUserId;
+  const roleSelect = h(
+    'select',
+    {
+      class: 'input input-sm user-role',
+      dataset: { userId: user.id },
+      disabled: self,
+      title: self ? 'You cannot change your own role' : 'Change role',
+      'aria-label': `Role for ${user.username}`,
+    },
+    h('option', { value: 'user', selected: user.role === 'user' }, 'User'),
+    h('option', { value: 'admin', selected: user.role === 'admin' }, 'Administrator')
+  );
+  roleSelect.addEventListener('change', () => changeUserRole(user, roleSelect.value));
+
+  const actions = [
+    h('button', { class: 'btn btn-sm btn-ghost', type: 'button', dataset: { action: 'reset' }, onClick: () => openResetPasswordModal(user) }, 'Reset password'),
+    h(
+      'button',
+      {
+        class: `btn btn-sm ${user.active ? 'btn-ghost' : 'btn-primary'}`,
+        type: 'button',
+        dataset: { action: 'toggle' },
+        disabled: self,
+        title: self ? 'You cannot disable your own account' : '',
+        onClick: () => toggleUserActive(user),
+      },
+      user.active ? 'Disable' : 'Enable'
+    ),
+  ];
+  if (!self) {
+    actions.push(
+      h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', dataset: { action: 'delete' }, onClick: () => deleteUser(user) }, 'Delete')
+    );
+  }
+
+  return h(
+    'tr',
+    { dataset: { userId: user.id, username: user.username } },
+    h(
+      'td',
+      {},
+      h(
+        'div',
+        { class: 'user-cell' },
+        h('span', { class: 'account-avatar', 'aria-hidden': 'true' }, user.username.slice(0, 1).toUpperCase()),
+        h(
+          'div',
+          {},
+          h('div', { class: 'user-name' }, h('b', {}, user.username), self ? h('span', { class: 'badge badge-you' }, 'You') : null),
+          h(
+            'div',
+            { class: 'user-created' },
+            `Added ${formatDate(user.createdAt)}${user.createdBy ? ` by ${user.createdBy}` : ''}`
+          )
+        )
+      )
+    ),
+    h('td', {}, roleSelect),
+    h('td', {}, h('span', { class: `badge ${user.active ? 'badge-active' : 'badge-rejected'}` }, user.active ? 'Active' : 'Disabled')),
+    h('td', {}, user.lastLoginAt ? formatDate(user.lastLoginAt) : 'Never'),
+    h('td', {}, h('div', { class: 'user-actions' }, actions))
+  );
+}
+
+async function loadUsers() {
+  state.usersLoading = true;
+  state.usersError = '';
+  renderUsersBody();
+  const res = await window.admin.listUsers();
+  state.usersLoading = false;
+  if (!ensureSession(res)) return;
+  if (!res.ok) {
+    state.usersError = res.error;
+    state.users = null;
+  } else {
+    state.users = res.data.items;
+    state.currentUserId = res.data.currentId;
+  }
+  if (state.view === 'users') renderUsersBody();
+}
+
+async function changeUserRole(user, role) {
+  if (role === user.role || !isAdmin()) return;
+  const res = await window.admin.updateUser({ id: user.id, role });
+  if (!ensureSession(res)) return;
+  if (!res.ok) {
+    toast(res.error, 'error');
+    renderUsersBody();
+    return;
+  }
+  toast(`${user.username} is now ${role === 'admin' ? 'an administrator' : 'a user'}`, 'success');
+  await loadUsers();
+}
+
+async function toggleUserActive(user) {
+  if (!isAdmin()) return;
+  const res = await window.admin.updateUser({ id: user.id, active: !user.active });
+  if (!ensureSession(res)) return;
+  if (!res.ok) {
+    toast(res.error, 'error');
+    return;
+  }
+  toast(user.active ? `${user.username} disabled` : `${user.username} enabled`, 'success');
+  await loadUsers();
+}
+
+async function deleteUser(user) {
+  if (!isAdmin()) return;
+  const ok = await confirmModal({
+    title: 'Delete this user?',
+    message: `“${user.username}” will be removed from the database and can no longer sign in. Articles they wrote stay in the database.`,
+    confirmLabel: 'Delete user',
+    danger: true,
+  });
+  if (!ok) return;
+  const res = await window.admin.deleteUser(user.id);
+  if (!ensureSession(res)) return;
+  if (!res.ok) {
+    toast(res.error, 'error');
+    return;
+  }
+  toast('User deleted', 'success');
+  await loadUsers();
+}
+
+function openAddUserModal() {
+  if (!isAdmin()) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const close = (result) => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(null);
+    };
+
+    const usernameInput = h('input', {
+      class: 'input',
+      id: 'nu-username',
+      type: 'text',
+      maxlength: '32',
+      autocomplete: 'off',
+      autocapitalize: 'none',
+      spellcheck: 'false',
+      placeholder: 'Username',
+    });
+    const passwordInput = h('input', {
+      class: 'input',
+      id: 'nu-password',
+      type: 'password',
+      maxlength: '128',
+      autocomplete: 'new-password',
+      placeholder: 'Temporary password',
+    });
+    const confirmInput = h('input', {
+      class: 'input',
+      id: 'nu-confirm',
+      type: 'password',
+      maxlength: '128',
+      autocomplete: 'new-password',
+      placeholder: 'Repeat the password',
+    });
+    const roleSelect = h(
+      'select',
+      { class: 'input', id: 'nu-role' },
+      h('option', { value: 'user', selected: true }, 'User — writes articles, submissions need approval'),
+      h('option', { value: 'admin' }, 'Administrator — full access, reviews and publishes')
+    );
+    const errEl = h('div', { class: 'modal-error', id: 'nu-error', role: 'alert' });
+    const okBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'nu-ok' }, 'Create user');
+    let busy = false;
+
+    const submit = async () => {
+      if (busy) return;
+      errEl.textContent = '';
+      const username = usernameInput.value.trim();
+      const password = passwordInput.value;
+      const nameError = usernameRuleError(username);
+      if (nameError) {
+        errEl.textContent = nameError;
+        usernameInput.focus();
+        return;
+      }
+      const passError = passwordRuleError(password, username);
+      if (passError) {
+        errEl.textContent = passError;
+        passwordInput.focus();
+        return;
+      }
+      if (password !== confirmInput.value) {
+        errEl.textContent = 'Passwords do not match.';
+        confirmInput.focus();
+        return;
+      }
+      busy = true;
+      okBtn.disabled = true;
+      okBtn.textContent = 'Creating…';
+      const res = await window.admin.createUser({ username, password, role: roleSelect.value });
+      busy = false;
+      if (!okBtn.isConnected) return;
+      okBtn.disabled = false;
+      okBtn.textContent = 'Create user';
+      if (!ensureSession(res)) return;
+      if (!res.ok) {
+        errEl.textContent = res.error || 'Could not create the user.';
+        return;
+      }
+      toast(`User “${res.data.username}” created`, 'success');
+      close(res.data);
+    };
+    okBtn.addEventListener('click', submit);
+
+    const form = h(
+      'form',
+      { class: 'modal-form', novalidate: true, onSubmit: (e) => { e.preventDefault(); submit(); } },
+      h('div', { class: 'modal-field' }, h('label', { class: 'field-label', for: 'nu-username' }, 'Username'), usernameInput),
+      h(
+        'div',
+        { class: 'modal-field' },
+        h('label', { class: 'field-label', for: 'nu-password' }, 'Password'),
+        passwordInput,
+        h('p', { class: 'auth-hint' }, PASSWORD_HINT)
+      ),
+      h('div', { class: 'modal-field' }, h('label', { class: 'field-label', for: 'nu-confirm' }, 'Confirm password'), confirmInput),
+      h(
+        'div',
+        { class: 'modal-field' },
+        h('label', { class: 'field-label', for: 'nu-role' }, 'Role'),
+        roleSelect,
+        h('p', { class: 'field-hint' }, 'New users get the User role unless you choose Administrator.')
+      ),
+      errEl
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': 'Add user',
+        onClick: (e) => {
+          if (e.target === overlay) close(null);
+        },
+      },
+      h(
+        'div',
+        { class: 'modal modal-lg' },
+        h('h3', { class: 'modal-title' }, 'Add user'),
+        form,
+        h(
+          'div',
+          { class: 'modal-actions' },
+          h('button', { class: 'btn btn-ghost', type: 'button', id: 'nu-cancel', onClick: () => close(null) }, 'Cancel'),
+          okBtn
+        )
+      )
+    );
+    document.addEventListener('keydown', onKey);
+    modalRoot.appendChild(overlay);
+    usernameInput.focus();
+  }).then(async (created) => {
+    if (created && state.view === 'users') await loadUsers();
+    return created;
+  });
+}
+
+function openResetPasswordModal(user) {
+  if (!isAdmin()) return;
+  return new Promise((resolve) => {
+    const close = (result) => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(null);
+    };
+
+    const passwordInput = h('input', {
+      class: 'input',
+      id: 'rp-password',
+      type: 'password',
+      maxlength: '128',
+      autocomplete: 'new-password',
+      placeholder: 'New password',
+    });
+    const confirmInput = h('input', {
+      class: 'input',
+      id: 'rp-confirm',
+      type: 'password',
+      maxlength: '128',
+      autocomplete: 'new-password',
+      placeholder: 'Repeat the new password',
+    });
+    const errEl = h('div', { class: 'modal-error', id: 'rp-error', role: 'alert' });
+    const okBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'rp-ok' }, 'Set new password');
+    let busy = false;
+
+    const submit = async () => {
+      if (busy) return;
+      errEl.textContent = '';
+      const next = passwordInput.value;
+      const ruleError = passwordRuleError(next, user.username);
+      if (ruleError) {
+        errEl.textContent = ruleError;
+        passwordInput.focus();
+        return;
+      }
+      if (next !== confirmInput.value) {
+        errEl.textContent = 'Passwords do not match.';
+        confirmInput.focus();
+        return;
+      }
+      busy = true;
+      okBtn.disabled = true;
+      okBtn.textContent = 'Updating…';
+      const res = await window.admin.resetUserPassword({ id: user.id, newPassword: next });
+      busy = false;
+      if (!okBtn.isConnected) return;
+      okBtn.disabled = false;
+      okBtn.textContent = 'Set new password';
+      if (!ensureSession(res)) return;
+      if (!res.ok) {
+        errEl.textContent = res.error || 'Could not reset the password.';
+        return;
+      }
+      toast(`Password reset for ${user.username}`, 'success');
+      close(true);
+    };
+    okBtn.addEventListener('click', submit);
+
+    const form = h(
+      'form',
+      { class: 'modal-form', novalidate: true, onSubmit: (e) => { e.preventDefault(); submit(); } },
+      h(
+        'p',
+        { class: 'modal-text' },
+        `Choose a new password for “${user.username}”. Their current sessions become invalid and any temporary lock is cleared.`
+      ),
+      h(
+        'div',
+        { class: 'modal-field' },
+        h('label', { class: 'field-label', for: 'rp-password' }, 'New password'),
+        passwordInput,
+        h('p', { class: 'auth-hint' }, PASSWORD_HINT)
+      ),
+      h('div', { class: 'modal-field' }, h('label', { class: 'field-label', for: 'rp-confirm' }, 'Confirm new password'), confirmInput),
+      errEl
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': 'Reset password',
+        onClick: (e) => {
+          if (e.target === overlay) close(null);
+        },
+      },
+      h(
+        'div',
+        { class: 'modal modal-lg' },
+        h('h3', { class: 'modal-title' }, 'Reset password'),
+        form,
+        h(
+          'div',
+          { class: 'modal-actions' },
+          h('button', { class: 'btn btn-ghost', type: 'button', id: 'rp-cancel', onClick: () => close(null) }, 'Cancel'),
+          okBtn
+        )
+      )
+    );
+    document.addEventListener('keydown', onKey);
+    modalRoot.appendChild(overlay);
+    passwordInput.focus();
+  });
 }
 
 // ---------- database view ----------
@@ -1421,6 +2159,11 @@ function renderDatabaseView() {
       showResult();
       return;
     }
+    if (res.data.reloginRequired) {
+      toast(`Connected to “${res.data.database}”. Sign in again with an account from that database.`, 'info');
+      setTimeout(() => location.reload(), 900);
+      return;
+    }
     applyBootstrap(res);
     state.overview = null;
     const d = res.data.status;
@@ -1451,6 +2194,11 @@ function renderDatabaseView() {
     if (!res.ok) {
       state.dbResult = { kind: 'error', title: 'Could not restore defaults', text: res.error };
       showResult();
+      return;
+    }
+    if (res.data.reloginRequired) {
+      toast(`Connected to “${res.data.database}”. Sign in again with an account from that database.`, 'info');
+      setTimeout(() => location.reload(), 900);
       return;
     }
     applyBootstrap(res);
@@ -1690,11 +2438,13 @@ async function openEditor(id) {
       article: res.data,
       gallery: (res.data.gallery || []).map((g) => ({ url: g.url, caption: g.caption || '' })),
       slugTouched: true,
+      showingRevision: false,
     };
   } else {
     state.editor = {
       id: null,
       slugTouched: false,
+      showingRevision: false,
       gallery: [],
       article: {
         title: '',
@@ -1702,7 +2452,7 @@ async function openEditor(id) {
         summary: '',
         content: '',
         category: '',
-        author: '',
+        author: state.username || '',
         image: '',
         tags: [],
         featured: false,
@@ -1734,8 +2484,20 @@ function renderEditorView() {
   const a = editor.article;
   const gallery = editor.gallery;
   const isEdit = Boolean(editor.id);
+  const adminMode = isAdmin();
   const viewRoot = els.viewRoot;
   viewRoot.textContent = '';
+
+  const saveLabel = adminMode
+    ? isEdit
+      ? 'Save changes'
+      : 'Publish article'
+    : isEdit && a.status === 'published'
+      ? 'Submit changes for approval'
+      : isEdit
+        ? 'Resubmit for approval'
+        : 'Submit for approval';
+  const savingLabel = adminMode ? 'Saving…' : 'Submitting…';
 
   // --- header ---
   const back = () => {
@@ -1745,11 +2507,7 @@ function renderEditorView() {
     loadList();
   };
 
-  const saveBtn = h(
-    'button',
-    { class: 'btn btn-primary btn-save', type: 'submit', form: 'editor-form', id: 'save-btn' },
-    isEdit ? 'Save changes' : 'Publish article'
-  );
+  const saveBtn = h('button', { class: 'btn btn-primary btn-save', type: 'submit', form: 'editor-form', id: 'save-btn' }, saveLabel);
 
   els.saveHint = h(
     'span',
@@ -1773,6 +2531,109 @@ function renderEditorView() {
       saveBtn
     )
   );
+
+  const loadRevision = (rev) => {
+    state.editor = {
+      ...editor,
+      showingRevision: true,
+      slugTouched: true,
+      gallery: (rev.gallery || []).map((g) => ({ url: g.url, caption: g.caption || '' })),
+      article: {
+        ...a,
+        title: rev.title || '',
+        slug: rev.slug || '',
+        summary: rev.summary || '',
+        content: rev.content || '',
+        category: rev.category || '',
+        author: rev.author || '',
+        image: rev.image || '',
+        tags: rev.tags || [],
+      },
+    };
+    renderEditorView();
+    els.main.scrollTop = 0;
+  };
+
+  const buildReviewBanner = () => {
+    const actions = [];
+    let kind = '';
+    let title = '';
+    let text = '';
+
+    if (a.status === 'pending') {
+      kind = 'pending';
+      title = adminMode ? 'Waiting for review' : 'Pending approval';
+      text = adminMode
+        ? `Submitted by ${a.submittedBy || 'a writer'}${a.submittedAt ? ` on ${formatDate(a.submittedAt)}` : ''}. Approve to publish it on the website, or reject it with a reason.`
+        : `Submitted${a.submittedAt ? ` on ${formatDate(a.submittedAt)}` : ''} and waiting for an administrator to review it. It stays hidden from the website until approved.`;
+      if (adminMode) {
+        actions.push(
+          h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'banner-approve', onClick: async () => { if (await approveArticle(a, false)) openEditor(a.id); } }, 'Approve & publish'),
+          h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', id: 'banner-reject', onClick: async () => { if (await rejectArticle(a, false)) openEditor(a.id); } }, 'Reject')
+        );
+      }
+    } else if (a.status === 'rejected') {
+      kind = 'rejected';
+      title = adminMode ? `Rejected${a.reviewedBy ? ` by ${a.reviewedBy}` : ''}` : 'Changes requested';
+      text = `${a.rejectionReason ? `Reason: ${a.rejectionReason}. ` : ''}${
+        adminMode ? 'Approve to publish it as it is, or edit and save it first.' : 'Edit the article and resubmit it for approval.'
+      }`;
+      if (adminMode) {
+        actions.push(
+          h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'banner-approve', onClick: async () => { if (await approveArticle(a, false)) openEditor(a.id); } }, 'Approve & publish')
+        );
+      }
+    } else if (a.rejectionReason) {
+      kind = 'rejected';
+      title = 'Submitted changes were rejected';
+      text = `Reason: ${a.rejectionReason}. The live article stays exactly as it was. ${
+        adminMode ? 'Edit the article and save to publish directly.' : 'You can edit it and submit new changes for approval.'
+      }`;
+    }
+
+    if (a.pendingRevision) {
+      const rev = a.pendingRevision;
+      if (editor.showingRevision) {
+        kind = 'info';
+        title = 'Viewing submitted version';
+        text = adminMode
+          ? 'These are the changes waiting for approval. Approve them to update the live article, or reject them to keep the live article as it is.'
+          : 'These are the changes waiting for administrator approval. They are not on the website yet. Saving replaces this pending request with your current edits.';
+        actions.push(
+          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', id: 'banner-live', onClick: () => openEditor(a.id) }, 'Back to live version')
+        );
+        if (adminMode) {
+          actions.push(
+            h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', id: 'banner-reject', onClick: async () => { if (await rejectArticle(a, false)) openEditor(a.id); } }, 'Reject'),
+            h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'banner-approve', onClick: async () => { if (await approveArticle(a, false)) openEditor(a.id); } }, 'Approve changes')
+          );
+        }
+      } else {
+        kind = 'pending';
+        title = adminMode ? 'Changes awaiting review' : 'Changes pending approval';
+        text = adminMode
+          ? `Submitted by ${rev.submittedBy || 'a writer'}${rev.submittedAt ? ` on ${formatDate(rev.submittedAt)}` : ''}. The live article is unchanged until you approve.`
+          : `Your edits${rev.submittedAt ? ` from ${formatDate(rev.submittedAt)}` : ''} are waiting for administrator approval. The live article stays as it was until then.`;
+        actions.push(
+          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', id: 'banner-load-rev', onClick: () => loadRevision(rev) }, 'Load submitted version')
+        );
+        if (adminMode) {
+          actions.push(
+            h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', id: 'banner-reject', onClick: async () => { if (await rejectArticle(a, false)) openEditor(a.id); } }, 'Reject'),
+            h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'banner-approve', onClick: async () => { if (await approveArticle(a, false)) openEditor(a.id); } }, 'Approve changes')
+          );
+        }
+      }
+    }
+
+    if (!title) return null;
+    return h(
+      'div',
+      { class: `review-banner review-banner-${kind}`, id: 'review-banner', role: 'status' },
+      h('div', { class: 'review-body' }, h('b', {}, title), h('p', {}, text)),
+      actions.length ? h('div', { class: 'review-actions' }, actions) : null
+    );
+  };
 
   // --- title / slug / summary ---
   const titleInput = h('input', {
@@ -2248,13 +3109,19 @@ function renderEditorView() {
           { class: 'panel' },
           field({ name: 'category', label: 'Category', control: categorySelect }),
           field({ name: 'author', label: 'Author', control: authorInput }),
-          field({ name: 'publishedAt', label: 'Published at', control: publishedInput }),
-          h(
-            'label',
-            { class: 'check-row', for: 'f-featured' },
-            featuredInput,
-            h('span', {}, h('b', {}, 'Featured story'), h('small', {}, 'Highlight this article in the homepage hero area'))
-          )
+          adminMode ? field({ name: 'publishedAt', label: 'Published at', control: publishedInput }) : null,
+          adminMode
+            ? h(
+                'label',
+                { class: 'check-row', for: 'f-featured' },
+                featuredInput,
+                h('span', {}, h('b', {}, 'Featured story'), h('small', {}, 'Highlight this article in the homepage hero area'))
+              )
+            : h(
+                'p',
+                { class: 'field-hint writer-note', id: 'writer-note' },
+                'Articles you submit are reviewed by an administrator before they appear on the website. Featured placement and publication date are managed by administrators.'
+              )
         ),
         isEdit
           ? h(
@@ -2307,8 +3174,8 @@ function renderEditorView() {
       .split(/[,،]/)
       .map((t) => t.trim())
       .filter(Boolean),
-    featured: featuredInput.checked,
-    publishedAt: publishedInput.value ? new Date(publishedInput.value).toISOString() : '',
+    featured: adminMode ? featuredInput.checked : false,
+    publishedAt: adminMode ? (publishedInput.value ? new Date(publishedInput.value).toISOString() : '') : '',
   });
 
   const validateLocal = (values) => {
@@ -2329,7 +3196,7 @@ function renderEditorView() {
     if (values.gallery.length > MAX_GALLERY) {
       errors.gallery = `A gallery can hold up to ${MAX_GALLERY} images.`;
     }
-    if (!values.publishedAt || Number.isNaN(new Date(values.publishedAt).getTime())) {
+    if (adminMode && (!values.publishedAt || Number.isNaN(new Date(values.publishedAt).getTime()))) {
       errors.publishedAt = 'Published date is invalid.';
     }
     return errors;
@@ -2360,19 +3227,27 @@ function renderEditorView() {
     const setSaving = (saving) => {
       state.saving = saving;
       saveBtn.disabled = saving;
-      saveBtn.textContent = saving ? 'Saving…' : isEdit ? 'Save changes' : 'Publish article';
+      saveBtn.textContent = saving ? savingLabel : saveLabel;
     };
 
     setSaving(true);
     const res = await window.admin.save({ id: editor.id, article: values });
     setSaving(false);
+    if (!ensureSession(res)) return;
 
     if (!res.ok) {
       toast(res.error, 'error');
       return;
     }
 
-    toast(isEdit ? 'Changes saved' : 'Article published', 'success');
+    const notice = adminMode
+      ? isEdit
+        ? 'Changes saved'
+        : 'Article published'
+      : isEdit && a.status === 'published'
+        ? 'Changes submitted for approval'
+        : 'Article submitted for approval';
+    toast(notice, 'success');
     await loadBootstrap();
     state.view = 'list';
     state.filters.page = 1;
@@ -2382,6 +3257,8 @@ function renderEditorView() {
   });
 
   viewRoot.appendChild(header);
+  const banner = buildReviewBanner();
+  if (banner) viewRoot.appendChild(banner);
   viewRoot.appendChild(form);
 
   if (!isEdit) {
@@ -2441,7 +3318,8 @@ async function init() {
     renderAuth(res.data);
     return;
   }
-  state.username = res.data.username || '';
+  state.user = res.data.user || null;
+  state.username = res.data.user?.username || '';
   await bootApp();
 }
 

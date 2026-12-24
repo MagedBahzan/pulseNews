@@ -2142,3 +2142,168 @@ select.input {
     display: none;
   }
 }
+
+/* ---------- roles, review workflow & users ---------- */
+
+.badge-pending {
+  background: var(--gold-soft);
+  color: var(--gold);
+}
+
+.badge-rejected {
+  background: var(--accent-soft);
+  color: #8f1122;
+}
+
+.badge-active {
+  background: #e7f7ef;
+  color: #116b45;
+}
+
+.badge-you {
+  background: var(--surface-2, #f1f0ec);
+  color: var(--muted, #6b6f7a);
+}
+
+.writer-note {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2, #f7f6f2);
+  border: 1px solid var(--border);
+  line-height: 1.55;
+}
+
+.review-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(16, 20, 30, 0.05));
+}
+
+.review-banner-pending {
+  border-left-color: #c98a00;
+  background: #fffaf0;
+}
+
+.review-banner-rejected {
+  border-left-color: var(--red);
+  background: #fdf3f4;
+}
+
+.review-banner-info {
+  border-left-color: #3b6fc4;
+  background: #f3f7fd;
+}
+
+.review-body {
+  min-width: 220px;
+  flex: 1 1 320px;
+}
+
+.review-body b {
+  display: block;
+  font-size: 13.5px;
+  margin-bottom: 2px;
+}
+
+.review-body p {
+  margin: 0;
+  color: var(--text-2, #4a4f5a);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.review-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.users-body {
+  margin-top: 16px;
+}
+
+.users-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.users-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.users-table th {
+  text-align: left;
+  padding: 10px 14px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--surface-2, #f7f6f2);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.users-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.users-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.user-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 170px;
+}
+
+.user-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+}
+
+.user-created {
+  color: var(--muted);
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+
+.user-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.users-table .input-sm,
+.input-sm {
+  width: auto;
+  min-width: 130px;
+  padding: 6px 28px 6px 10px;
+  font-size: 12.5px;
+}
+
+.modal-form .summary-input {
+  min-height: 96px;
+  resize: vertical;
+}

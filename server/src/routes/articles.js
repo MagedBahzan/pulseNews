@@ -5,6 +5,8 @@ import { CATEGORIES } from '../data/articles.js';
 const router = Router();
 const LIST_FIELDS = '-content -gallery';
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,159}$/i;
+// Articles submitted from the desktop app stay hidden until an administrator approves them.
+const PUBLIC_FILTER = { status: { $nin: ['pending', 'rejected'] } };
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -22,7 +24,7 @@ router.get('/articles', async (req, res, next) => {
     const sort = pickString(req.query.sort, 20) || 'latest';
     const page = pickString(req.query.page, 10);
     const limit = pickString(req.query.limit, 10);
-    const filter = {};
+    const filter = { ...PUBLIC_FILTER };
 
     if (category && category !== 'All') filter.category = category;
     if (q) {
@@ -68,7 +70,7 @@ router.get('/articles', async (req, res, next) => {
 router.get('/articles/featured', async (req, res, next) => {
   try {
     const limit = Math.min(6, Math.max(1, parseInt(pickString(req.query.limit, 10), 10) || 4));
-    const articles = await Article.find({ featured: true }, LIST_FIELDS)
+    const articles = await Article.find({ ...PUBLIC_FILTER, featured: true }, LIST_FIELDS)
       .sort({ publishedAt: -1 })
       .limit(limit);
     res.json({ articles });
@@ -80,7 +82,7 @@ router.get('/articles/featured', async (req, res, next) => {
 router.get('/articles/trending', async (req, res, next) => {
   try {
     const limit = Math.min(10, Math.max(1, parseInt(pickString(req.query.limit, 10), 10) || 5));
-    const articles = await Article.find({}, LIST_FIELDS)
+    const articles = await Article.find(PUBLIC_FILTER, LIST_FIELDS)
       .sort({ views: -1 })
       .limit(limit);
     res.json({ articles });
@@ -96,7 +98,7 @@ router.get('/articles/:slug', async (req, res, next) => {
       return res.status(404).json({ message: 'Article not found' });
     }
     const article = await Article.findOneAndUpdate(
-      { slug },
+      { ...PUBLIC_FILTER, slug },
       { $inc: { views: 1 } },
       { new: true }
     );
@@ -105,7 +107,7 @@ router.get('/articles/:slug', async (req, res, next) => {
     }
 
     const related = await Article.find(
-      { category: article.category, _id: { $ne: article._id } },
+      { ...PUBLIC_FILTER, category: article.category, _id: { $ne: article._id } },
       LIST_FIELDS
     )
       .sort({ publishedAt: -1 })
@@ -120,6 +122,7 @@ router.get('/articles/:slug', async (req, res, next) => {
 router.get('/categories', async (req, res, next) => {
   try {
     const counts = await Article.aggregate([
+      { $match: PUBLIC_FILTER },
       { $group: { _id: '$category', count: { $sum: 1 } } },
     ]);
     const countMap = Object.fromEntries(counts.map((c) => [c._id, c.count]));
