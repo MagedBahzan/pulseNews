@@ -29,23 +29,26 @@ export default function Sidebar() {
           </div>
         )}
         {trending.error && <p className="side-error">Could not load trending stories.</p>}
-        {trending.data && (
-          <ol className="trending-list">
-            {trending.data.articles.map((article, index) => (
-              <li key={article._id} className="trending-item">
-                <span className="trending-rank">{String(index + 1).padStart(2, '0')}</span>
-                <div>
-                  <Link to={`/article/${article.slug}`} className="trending-title">
-                    {article.title}
-                  </Link>
-                  <div className="trending-meta">
-                    {article.category} · {formatViews(article.views)} views
+        {trending.data &&
+          (trending.data.articles.length > 0 ? (
+            <ol className="trending-list">
+              {trending.data.articles.map((article, index) => (
+                <li key={article._id} className="trending-item">
+                  <span className="trending-rank">{String(index + 1).padStart(2, '0')}</span>
+                  <div>
+                    <Link to={`/article/${article.slug}`} className="trending-title">
+                      {article.title}
+                    </Link>
+                    <div className="trending-meta">
+                      {article.category} · {formatViews(article.views)} views
+                    </div>
                   </div>
-                </div>
-              </li>
-            ))}
-          </ol>
-        )}
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="side-empty">No trending stories yet.</p>
+          ))}
       </section>
 
       <section className="side-block">

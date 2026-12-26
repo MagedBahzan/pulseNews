@@ -7,6 +7,7 @@ import { config } from './config.js';
 import { connectDB } from './db.js';
 import { seedIfEmpty } from './seed.js';
 import articlesRouter from './routes/articles.js';
+import adminRouter from './routes/admin.js';
 
 const RATE_WINDOW_MS = 60_000;
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
@@ -84,6 +85,7 @@ app.get('/api/health', apiHeaders, (req, res) => {
   });
 });
 
+app.use('/api/admin', apiHeaders, rateLimit, adminRouter);
 app.use('/api', apiHeaders, rateLimit, articlesRouter);
 
 app.use('/api', (req, res) => {

@@ -10,12 +10,9 @@ import { formatRelative, readTime } from '../utils.js';
 function HeroMain({ article }) {
   return (
     <article className="hero-main">
-      <img
-        className="hero-img"
-        src={article.image}
-        alt={article.title}
-        onError={handleImageError}
-      />
+      {article.image && (
+        <img className="hero-img" src={article.image} alt={article.title} onError={handleImageError} />
+      )}
       <div className="hero-overlay" />
       <div className="hero-content">
         <Link to={`/category/${encodeURIComponent(article.category)}`} className="badge badge-onimage">
@@ -38,13 +35,15 @@ function HeroMain({ article }) {
 function HeroSide({ article }) {
   return (
     <article className="hero-side-card">
-      <img
-        className="hero-img"
-        src={article.image}
-        alt={article.title}
-        loading="lazy"
-        onError={handleImageError}
-      />
+      {article.image && (
+        <img
+          className="hero-img"
+          src={article.image}
+          alt={article.title}
+          loading="lazy"
+          onError={handleImageError}
+        />
+      )}
       <div className="hero-overlay" />
       <div className="hero-content">
         <Link to={`/category/${encodeURIComponent(article.category)}`} className="badge badge-onimage">
@@ -128,6 +127,8 @@ export default function HomePage() {
             pages={latest.data?.pages || 1}
             onPageChange={handlePage}
             onRetry={() => setReload((r) => r + 1)}
+            emptyTitle="No stories published yet"
+            emptyText="The newsroom is just getting started — new articles will appear here as soon as they are published."
           />
         </div>
         <Sidebar />

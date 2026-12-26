@@ -12,6 +12,7 @@ const SERVER_ENV_PATH = path.resolve(__dirname, '..', 'server', '.env');
 const DEFAULT_DB_NAME = serverConfig.defaultDbName;
 const SITE_URL = serverConfig.siteUrl;
 const DEFAULT_SERVER_URI = serverConfig.mongoDefaultUri;
+const SERVER_URL = serverConfig.serverUrl;
 const ARTICLE_COLUMNS = 'articles';
 const MAX_GALLERY = 12;
 const SESSION_IDLE_MS = 16 * 60 * 1000;
@@ -25,6 +26,9 @@ let mongoVersion = null;
 let lastDbError = '';
 let config = { serverUri: DEFAULT_SERVER_URI, database: DEFAULT_DB_NAME, syncServerEnv: true };
 let configSource = 'default';
+let serverAuth = { token: '', expiresAt: 0, username: '' };
+let lastServerError = '';
+let pendingServerSync = false;
 let mainWindow = null;
 const users = createUserService({ getDb: () => db });
 const session = { authed: false, userId: null, username: '', role: '', lastActivity: 0 };
@@ -166,7 +170,8 @@ function settingsPayload() {
   return {
     uri: config.serverUri,
     database: config.database,
-    syncServerEnv: config.syncServerEnv !== false,
+    syncServerEnv: true,
+    serverUrl: SERVER_URL || '',
     source: configSource,
     defaults: { uri: DEFAULT_SERVER_URI, database: DEFAULT_DB_NAME },
     envPath: SERVER_ENV_PATH,
@@ -226,6 +231,201 @@ function requireDb() {
   return db;
 }
 
+// Pre-login connection changes are only allowed while no database is reachable;
+// once connected, changing the connection requires an unlocked admin session.
+async function requirePreLoginDbChange() {
+  if (!db) return;
+  try {
+    await db.command({ ping: 1 });
+  } catch {
+    return;
+  }
+  throw new Error('The database is already connected. Sign in as an administrator to change the connection.');
+}
+
+async function testTarget(target) {
+  let testClient = null;
+  try {
+    try {
+      testClient = await openClient(target.serverUri, 3000);
+    } catch (err) {
+      throw new Error(
+        `Could not reach MongoDB at ${displayHost(target.serverUri)}. ` +
+          'Make sure your local MongoDB server is running (you can check it in MongoDB Compass), ' +
+          `then try again. (${err.code || err.message})`
+      );
+    }
+    const testDb = testClient.db(target.database);
+    const [info, articles, collections, dbList] = await Promise.all([
+      testDb.admin().serverInfo().catch(() => null),
+      testDb.collection(ARTICLE_COLUMNS).countDocuments().catch(() => 0),
+      testDb.listCollections({}, { nameOnly: true }).toArray().catch(() => []),
+      testClient
+        .db('admin')
+        .admin()
+        .listDatabases()
+        .then((r) => r.databases.filter((d) => !['admin', 'local', 'config'].includes(d.name)).length)
+        .catch(() => 0),
+    ]);
+    return {
+      serverUri: target.serverUri,
+      database: target.database,
+      version: info?.version || null,
+      articles,
+      collections: collections.length,
+      databases: dbList,
+      isCurrent: target.serverUri === config.serverUri && target.database === config.database,
+    };
+  } finally {
+    if (testClient) await testClient.close().catch(() => {});
+  }
+}
+
+// ---------- website server admin API ----------
+
+function httpError(message, code, extra = {}) {
+  return Object.assign(new Error(message), { code, ...extra });
+}
+
+async function serverRequest(pathname, { method = 'GET', body, token = '', timeout = 5000 } = {}) {
+  if (!SERVER_URL) throw httpError('Website server URL is not configured (SERVER_URL).', 'SERVER_NOT_CONFIGURED');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  let res;
+  try {
+    res = await fetch(`${SERVER_URL}${pathname}`, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw httpError(`The website server at ${SERVER_URL} did not respond in time. Make sure the API server is running, then try again.`, 'SERVER_UNREACHABLE');
+    }
+    throw httpError(
+      `Could not reach the website server at ${SERVER_URL}. Make sure the API server is running (cd server && npm start), then try again.`,
+      'SERVER_UNREACHABLE'
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    // non-JSON error body
+  }
+  if (!res.ok) {
+    throw httpError(data?.message || data?.error || `Website server request failed (HTTP ${res.status}).`, 'SERVER_HTTP_ERROR', { status: res.status });
+  }
+  return data;
+}
+
+function getServerToken() {
+  if (serverAuth.token && Date.now() < serverAuth.expiresAt - 10_000) return serverAuth.token;
+  return '';
+}
+
+async function authenticateServerAdmin(username, password) {
+  serverAuth = { token: '', expiresAt: 0, username: '' };
+  try {
+    const data = await serverRequest('/api/admin/session', { method: 'POST', body: { username, password }, timeout: 4000 });
+    serverAuth = { token: data.token, expiresAt: Date.parse(data.expiresAt) || 0, username: data.admin?.username || username };
+    lastServerError = '';
+    return true;
+  } catch (err) {
+    lastServerError = err.message || 'Could not verify administrator on the website server.';
+    return false;
+  }
+}
+
+async function serverStatusPayload() {
+  const payload = {
+    configured: Boolean(SERVER_URL),
+    url: SERVER_URL || '',
+    reachable: false,
+    authenticated: false,
+    serverDatabase: '',
+    serverUri: '',
+    adminUser: '',
+    pendingSync: pendingServerSync,
+    desktopDatabase: config.database,
+    error: '',
+  };
+  if (!SERVER_URL) {
+    payload.error = 'SERVER_URL is not configured.';
+    return payload;
+  }
+  const token = getServerToken();
+  if (token) {
+    try {
+      const data = await serverRequest('/api/admin/status', { token, timeout: 4000 });
+      payload.reachable = true;
+      payload.authenticated = true;
+      payload.serverDatabase = data.database || '';
+      payload.serverUri = data.uri || '';
+      payload.adminUser = data.admin?.username || serverAuth.username;
+      if (pendingServerSync) payload.error = lastServerError || 'The website server has not been updated to this database yet.';
+      return payload;
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        serverAuth = { token: '', expiresAt: 0, username: '' };
+        lastServerError = 'Administrator verification on the website server is required.';
+      } else {
+        payload.error = err.message;
+        return payload;
+      }
+    }
+  }
+  try {
+    const health = await serverRequest('/api/health', { timeout: 3000 });
+    payload.reachable = health?.status === 'ok';
+    if (!payload.reachable) payload.error = 'Website server reported an unhealthy state.';
+  } catch (err) {
+    payload.error = err.message;
+  }
+  return payload;
+}
+
+async function pushServerDatabase(target) {
+  const token = getServerToken();
+  if (!token) {
+    throw httpError('Administrator authorization on the website server is required. Verify your administrator password, then try again.', 'SERVER_AUTH_REQUIRED');
+  }
+  try {
+    const data = await serverRequest('/api/admin/database', {
+      method: 'PUT',
+      token,
+      body: { uri: target.serverUri, database: target.database },
+      timeout: 12000,
+    });
+    pendingServerSync = false;
+    return data;
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) {
+      serverAuth = { token: '', expiresAt: 0, username: '' };
+      throw httpError('Administrator authorization on the website server has expired. Verify your administrator password, then try again.', 'SERVER_AUTH_REQUIRED');
+    }
+    throw err;
+  }
+}
+
+async function syncServerAfterAdminAuth(username, password) {
+  if (!(await authenticateServerAdmin(username, password))) return;
+  if (!pendingServerSync) return;
+  try {
+    await pushServerDatabase(config);
+  } catch (err) {
+    lastServerError = err.message;
+    console.warn('[admin] pending website server update failed:', err.message);
+  }
+}
+
 // ---------- helpers ----------
 
 const wrap = async (fn) => {
@@ -233,7 +433,7 @@ const wrap = async (fn) => {
     return { ok: true, data: await fn() };
   } catch (err) {
     console.error('[admin]', err.message);
-    return { ok: false, error: err.message || 'Unexpected error' };
+    return { ok: false, error: err.message || 'Unexpected error', ...(err.code ? { code: err.code } : {}) };
   }
 };
 
@@ -473,6 +673,7 @@ function clearSession() {
   session.username = '';
   session.role = '';
   session.lastActivity = 0;
+  serverAuth = { token: '', expiresAt: 0, username: '' };
 }
 
 // Re-checks the signed-in user against the database on every call so role changes,
@@ -529,6 +730,7 @@ async function authStatusPayload() {
     payload.needsSetup = (await users.countUsers()) === 0;
   } catch (err) {
     payload.dbError = lastDbError || err.message || 'Database is unavailable.';
+    payload.connection = { uri: config.serverUri, database: config.database };
   }
   if (session.authed && payload.dbConnected) {
     payload.authed = true;
@@ -559,12 +761,18 @@ function registerIpc() {
 
   ipcMain.handle('admin:auth:setup', authHandler(async (payload) => {
     if (!db) throw new Error(lastDbError || 'Database is not connected. Make sure your local MongoDB server is running, then retry.');
-    return unlock(await users.setup(payload));
+    const user = await users.setup(payload);
+    const result = unlock(user);
+    await syncServerAfterAdminAuth(payload.username, payload.password);
+    return result;
   }));
 
   ipcMain.handle('admin:auth:login', authHandler(async (payload) => {
     if (!db) throw new Error(lastDbError || 'Database is not connected. Make sure your local MongoDB server is running, then retry.');
-    return unlock(await users.login(payload));
+    const user = await users.login(payload);
+    const result = unlock(user);
+    await syncServerAfterAdminAuth(payload.username, payload.password);
+    return result;
   }));
 
   ipcMain.handle('admin:auth:lock', authHandler(() => {
@@ -586,50 +794,22 @@ function registerIpc() {
 
   ipcMain.handle('admin:settings:get', adminOnly(async () => settingsPayload()));
 
-  ipcMain.handle('admin:settings:test', adminOnly(async (ctx, payload) => {
+  ipcMain.handle('admin:auth:testConnection', authHandler(async (payload) => {
+    await requirePreLoginDbChange();
     const target = normalizeTarget({ uri: payload?.uri, database: payload?.database });
-    let testClient = null;
-    try {
-      try {
-        testClient = await openClient(target.serverUri, 3000);
-      } catch (err) {
-        throw new Error(
-          `Could not reach MongoDB at ${displayHost(target.serverUri)}. ` +
-            'Make sure your local MongoDB server is running (you can check it in MongoDB Compass), ' +
-            `then try again. (${err.code || err.message})`
-        );
-      }
-      const testDb = testClient.db(target.database);
-      const [info, articles, collections, dbList] = await Promise.all([
-        testDb.admin().serverInfo().catch(() => null),
-        testDb.collection(ARTICLE_COLUMNS).countDocuments().catch(() => 0),
-        testDb.listCollections({}, { nameOnly: true }).toArray().catch(() => []),
-        testClient
-          .db('admin')
-          .admin()
-          .listDatabases()
-          .then((r) => r.databases.filter((d) => !['admin', 'local', 'config'].includes(d.name)).length)
-          .catch(() => 0),
-      ]);
-      return {
-        serverUri: target.serverUri,
-        database: target.database,
-        version: info?.version || null,
-        articles,
-        collections: collections.length,
-        databases: dbList,
-        isCurrent: target.serverUri === config.serverUri && target.database === config.database,
-      };
-    } finally {
-      if (testClient) await testClient.close().catch(() => {});
-    }
+    return testTarget(target);
   }));
 
-  ipcMain.handle('admin:settings:save', adminOnly(async (ctx, payload) => {
+  ipcMain.handle('admin:auth:connect', authHandler(async (payload) => {
+    await requirePreLoginDbChange();
     const target = normalizeTarget({ uri: payload?.uri, database: payload?.database });
     const syncServerEnv = payload?.syncServerEnv !== false;
-    const switched = target.serverUri !== config.serverUri || target.database !== config.database;
-    await connectTo(target);
+    try {
+      await connectTo(target);
+    } catch (err) {
+      lastDbError = err.message;
+      throw err;
+    }
     config = { ...target, syncServerEnv };
     configSource = 'file';
     saveSettingsFile({ serverUri: config.serverUri, database: config.database, syncServerEnv });
@@ -637,39 +817,103 @@ function registerIpc() {
     if (syncServerEnv) {
       writeEnvUri(config);
       envUpdated = true;
+      // No admin is signed in yet; the server is updated automatically after the first admin login.
+      pendingServerSync = true;
     }
+    clearSession();
+    return { ...(await authStatusPayload()), envUpdated };
+  }));
+
+  ipcMain.handle('admin:settings:test', adminOnly(async (ctx, payload) => {
+    const target = normalizeTarget({ uri: payload?.uri, database: payload?.database });
+    return testTarget(target);
+  }));
+
+  ipcMain.handle('admin:server:status', adminOnly(async () => serverStatusPayload()));
+
+  ipcMain.handle('admin:server:verify', adminOnly(async (ctx, payload) => {
+    const password = typeof payload?.password === 'string' ? payload.password : '';
+    if (!password) throw new Error('Enter your administrator password.');
+    const ok = await authenticateServerAdmin(ctx.username, password);
+    if (!ok) throw new Error(lastServerError || 'Could not verify administrator on the website server.');
+    if (pendingServerSync) {
+      try {
+        await pushServerDatabase(config);
+      } catch (err) {
+        lastServerError = err.message;
+      }
+    }
+    return serverStatusPayload();
+  }));
+
+  ipcMain.handle('admin:settings:save', adminOnly(async (ctx, payload) => {
+    const target = normalizeTarget({ uri: payload?.uri, database: payload?.database });
+    const switched = target.serverUri !== config.serverUri || target.database !== config.database;
+    let probe;
+    try {
+      probe = await openClient(target.serverUri);
+    } catch (err) {
+      throw new Error(
+        `Could not reach MongoDB at ${displayHost(target.serverUri)}. ` +
+          'Make sure your local MongoDB server is running (you can check it in MongoDB Compass), ' +
+          `then try again. (${err.code || err.message})`
+      );
+    }
+    await probe.close().catch(() => {});
+    // The running website server must switch first so the site keeps working with the new database.
+    const serverResult = await pushServerDatabase(target);
+    try {
+      await connectTo(target);
+    } catch (err) {
+      lastDbError = err.message;
+      throw err;
+    }
+    config = { ...target, syncServerEnv: true };
+    configSource = 'file';
+    saveSettingsFile({ serverUri: config.serverUri, database: config.database });
+    pendingServerSync = false;
+    const summary = {
+      database: serverResult.database || config.database,
+      uri: serverResult.uri || fullUriFor(config),
+      articles: serverResult.articles ?? 0,
+      envUpdated: serverResult.envUpdated !== false,
+      warning: serverResult.warning || '',
+    };
     if (switched) {
       // Accounts live in the database, so a different database needs a fresh sign-in.
       clearSession();
-      return { reloginRequired: true, database: config.database, envUpdated };
+      return { reloginRequired: true, database: config.database, serverUpdated: true, server: summary };
     }
     const bs = await bootstrap(ctx);
-    return { ...bs, envUpdated };
+    return { ...bs, serverUpdated: true, server: summary };
   }));
 
   ipcMain.handle('admin:settings:reset', adminOnly(async (ctx) => {
     const target = { serverUri: DEFAULT_SERVER_URI, database: DEFAULT_DB_NAME };
     const switched = target.serverUri !== config.serverUri || target.database !== config.database;
+    const serverResult = await pushServerDatabase(target);
     await connectTo(target);
-    const keepSync = config.syncServerEnv !== false;
-    config = { ...target, syncServerEnv: keepSync };
+    config = { ...target, syncServerEnv: true };
     configSource = 'default';
     try {
       fs.rmSync(settingsFile(), { force: true });
     } catch {
       // nothing to remove
     }
-    let envUpdated = false;
-    if (keepSync) {
-      writeEnvUri(config);
-      envUpdated = true;
-    }
+    pendingServerSync = false;
+    const summary = {
+      database: serverResult.database || config.database,
+      uri: serverResult.uri || fullUriFor(config),
+      articles: serverResult.articles ?? 0,
+      envUpdated: serverResult.envUpdated !== false,
+      warning: serverResult.warning || '',
+    };
     if (switched) {
       clearSession();
-      return { reloginRequired: true, database: config.database, envUpdated };
+      return { reloginRequired: true, database: config.database, serverUpdated: true, server: summary };
     }
     const bs = await bootstrap(ctx);
-    return { ...bs, envUpdated };
+    return { ...bs, serverUpdated: true, server: summary };
   }));
 
   ipcMain.handle('admin:db:overview', adminOnly(async () => {

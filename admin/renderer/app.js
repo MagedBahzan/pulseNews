@@ -59,6 +59,7 @@ const state = {
   siteUrl: DEFAULT_SITE_URL,
   status: null,
   settings: null,
+  serverStatus: null,
   overview: null,
   dbResult: null,
   booting: true,
@@ -456,37 +457,164 @@ function passwordStrength(password) {
 function renderDbErrorScreen(info) {
   stopIdleTimer();
   root.textContent = '';
+  const connection = info.connection || {};
   const errEl = h(
     'div',
     { class: 'auth-error', id: 'auth-error', role: 'alert' },
     info.dbError || 'Could not connect to the database.'
   );
-  const retryBtn = h('button', { class: 'btn btn-primary auth-submit', type: 'button', id: 'auth-retry' }, 'Retry connection');
+
+  const uriInput = h('input', {
+    class: 'input mono-input',
+    id: 'auth-db-uri',
+    type: 'text',
+    placeholder: 'mongodb://127.0.0.1:27018',
+    value: connection.uri || '',
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
+  const dbInput = h('input', {
+    class: 'input mono-input',
+    id: 'auth-db-name',
+    type: 'text',
+    maxlength: '60',
+    placeholder: 'newswepsite',
+    value: connection.database || '',
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
+  const syncInput = h('input', { type: 'checkbox', id: 'auth-db-sync', checked: true });
+
+  const resultBox = h('div', { class: 'result-box', id: 'auth-db-result', role: 'status', hidden: true });
+  const showResult = (kind, title, text) => {
+    resultBox.hidden = false;
+    resultBox.className = `result-box ${kind}`;
+    resultBox.textContent = '';
+    resultBox.appendChild(h('b', {}, title));
+    resultBox.appendChild(h('span', {}, text));
+  };
+
+  const retryBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 'auth-retry' }, 'Retry current');
+  const testBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 'auth-db-test' }, 'Test');
+  const connectBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'auth-db-connect' }, 'Connect');
+
+  let busy = false;
+  const setBusy = (next, label) => {
+    busy = next;
+    retryBtn.disabled = next;
+    testBtn.disabled = next;
+    connectBtn.disabled = next;
+    connectBtn.textContent = label || 'Connect';
+  };
+
   retryBtn.addEventListener('click', async () => {
-    errEl.textContent = '';
-    retryBtn.disabled = true;
-    retryBtn.textContent = 'Connecting…';
+    if (busy) return;
+    setBusy(true);
+    retryBtn.textContent = 'Retrying…';
     let res;
     try {
       res = await window.admin.authReconnect();
     } catch {
       res = { ok: false, error: 'Could not reach the application service.' };
     }
+    retryBtn.textContent = 'Retry current';
+    setBusy(false);
     if (res.ok && res.data.dbConnected) {
       renderAuth(res.data);
       return;
     }
-    retryBtn.disabled = false;
-    retryBtn.textContent = 'Retry connection';
-    errEl.textContent = (res.ok ? res.data.dbError : res.error) || 'Database is still unavailable.';
+    showResult('error', 'Database is still unavailable', (res.ok ? res.data.dbError : res.error) || 'Could not connect to the database.');
   });
+
+  testBtn.addEventListener('click', async () => {
+    if (busy) return;
+    resultBox.hidden = true;
+    setBusy(true);
+    testBtn.textContent = 'Testing…';
+    let res;
+    try {
+      res = await window.admin.authTestConnection({ uri: uriInput.value, database: dbInput.value });
+    } catch {
+      res = { ok: false, error: 'Could not reach the application service.' };
+    }
+    testBtn.textContent = 'Test';
+    setBusy(false);
+    if (!res.ok) {
+      showResult('error', 'Connection failed', res.error || 'Could not connect to that database.');
+      return;
+    }
+    const d = res.data;
+    showResult(
+      'success',
+      'Connection successful',
+      `Reached MongoDB ${d.version ? `v${d.version}` : ''} · database “${d.database}” contains ${numberFmt.format(d.articles)} article${d.articles === 1 ? '' : 's'} in ${d.collections} collection${d.collections === 1 ? '' : 's'}. Press Connect to use it.`
+    );
+  });
+
+  const runConnect = async (event) => {
+    if (event) event.preventDefault();
+    if (busy) return;
+    resultBox.hidden = true;
+    setBusy(true, 'Connecting…');
+    let res;
+    try {
+      res = await window.admin.authConnect({ uri: uriInput.value, database: dbInput.value, syncServerEnv: syncInput.checked });
+    } catch {
+      res = { ok: false, error: 'Could not reach the application service.' };
+    }
+    setBusy(false);
+    if (!res?.ok) {
+      showResult('error', 'Could not connect', res?.error || 'Could not connect to that database.');
+      return;
+    }
+    if (!res.data.dbConnected) {
+      showResult('error', 'Could not connect', res.data.dbError || 'Could not connect to that database.');
+      return;
+    }
+    if (res.data.envUpdated) {
+      toast('server/.env was updated. Sign in as administrator to update the running website server automatically.', 'info');
+    }
+    renderAuth(res.data);
+  };
+  connectBtn.addEventListener('click', () => runConnect());
+
+  const form = h(
+    'form',
+    { class: 'auth-form', id: 'auth-db-form', novalidate: true, onSubmit: runConnect },
+    h(
+      'div',
+      { class: 'auth-field' },
+      h('label', { for: 'auth-db-uri' }, 'New database link (Connection URI)'),
+      uriInput,
+      h(
+        'p',
+        { class: 'auth-hint' },
+        'e.g. mongodb://127.0.0.1:27018 for local MongoDB, or mongodb+srv://user:pass@host/db for Atlas.'
+      )
+    ),
+    h('div', { class: 'auth-field' }, h('label', { for: 'auth-db-name' }, 'Database name'), dbInput),
+    h(
+      'label',
+      { class: 'check-row', for: 'auth-db-sync' },
+      syncInput,
+      h(
+        'span',
+        {},
+        h('b', {}, "Also update the website's server/.env"),
+        h('small', {}, 'Rewrites only the MONGODB_URI line so the API server connects to the same database. The running website server is updated automatically when you sign in as administrator on the new database.')
+      )
+    ),
+    h('div', { class: 'auth-db-actions' }, retryBtn, testBtn, connectBtn),
+    resultBox
+  );
+
   root.appendChild(
     h(
       'div',
       { class: 'auth-screen' },
       h(
         'div',
-        { class: 'auth-panel auth-panel-single' },
+        { class: 'auth-panel auth-panel-single auth-panel-db' },
         h(
           'div',
           { class: 'auth-card' },
@@ -494,15 +622,15 @@ function renderDbErrorScreen(info) {
           h(
             'p',
             { class: 'auth-sub' },
-            'Accounts and articles are stored in your local MongoDB database. Make sure the MongoDB server is running (you can check it in MongoDB Compass), then retry.'
+            'Could not connect to the current database. Make sure MongoDB is running (check it in MongoDB Compass) and retry, or enter a different connection link below.'
           ),
           errEl,
-          retryBtn,
+          form,
           h(
             'p',
             { class: 'auth-foot' },
             h('span', { class: 'auth-foot-dot', 'aria-hidden': 'true' }),
-            'Local MongoDB is managed with MongoDB Compass · connection is set in server/.env'
+            'Local MongoDB is managed with MongoDB Compass · connection is set in server/.env or from this screen'
           )
         )
       )
@@ -852,6 +980,86 @@ function changePasswordModal() {
     document.addEventListener('keydown', onKey);
     modalRoot.appendChild(overlay);
     currentInput.focus();
+  });
+}
+
+function serverVerifyModal() {
+  return new Promise((resolve) => {
+    const close = (result) => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(false);
+    };
+
+    const passwordInput = h('input', { class: 'input', id: 'sv-password', type: 'password', maxlength: '128', autocomplete: 'current-password' });
+    const errEl = h('div', { class: 'modal-error', id: 'sv-error', role: 'alert' });
+    const okBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'sv-ok' }, 'Verify & continue');
+    let busy = false;
+
+    const submit = async () => {
+      if (busy) return;
+      errEl.textContent = '';
+      const password = passwordInput.value;
+      if (!password) {
+        errEl.textContent = 'Enter your administrator password.';
+        passwordInput.focus();
+        return;
+      }
+      busy = true;
+      okBtn.disabled = true;
+      okBtn.textContent = 'Verifying…';
+      let res;
+      try {
+        res = await window.admin.serverVerify({ password });
+      } catch {
+        res = { ok: false, error: 'Could not reach the application service.' };
+      }
+      busy = false;
+      okBtn.disabled = false;
+      okBtn.textContent = 'Verify & continue';
+      if (!res.ok) {
+        errEl.textContent = res.error || 'Could not verify administrator on the website server.';
+        passwordInput.value = '';
+        passwordInput.focus();
+        return;
+      }
+      state.serverStatus = res.data;
+      close(true);
+    };
+    okBtn.addEventListener('click', () => submit());
+
+    const form = h(
+      'form',
+      { class: 'modal-form', novalidate: true, onSubmit: (e) => { e.preventDefault(); submit(); } },
+      h('p', { class: 'auth-hint' }, 'Enter your administrator password to authorize this change on the running website server. The server only accepts an active administrator account from its current database.'),
+      h('div', { class: 'modal-field' }, h('label', { class: 'field-label', for: 'sv-password' }, 'Administrator password'), passwordInput),
+      errEl
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': 'Verify administrator',
+        onClick: (e) => {
+          if (e.target === overlay) close(false);
+        },
+      },
+      h('div', { class: 'modal modal-lg' }, h('h3', { class: 'modal-title' }, 'Verify administrator'), form, h(
+        'div',
+        { class: 'modal-actions' },
+        h('button', { class: 'btn btn-ghost', type: 'button', id: 'sv-cancel', onClick: () => close(false) }, 'Cancel'),
+        okBtn
+      ))
+    );
+    document.addEventListener('keydown', onKey);
+    modalRoot.appendChild(overlay);
+    passwordInput.focus();
   });
 }
 
@@ -2015,20 +2223,127 @@ async function openDatabaseView() {
   state.view = 'database';
   state.dbResult = null;
   state.overview = null;
+  state.serverStatus = null;
   renderSidebarActive();
   renderDatabaseView();
   els.main.scrollTop = 0;
   loadOverview();
+  loadServerStatus();
+}
+
+async function loadServerStatus() {
+  let res;
+  try {
+    res = await window.admin.serverStatus();
+  } catch {
+    res = { ok: false, error: 'Could not reach the application service.' };
+  }
+  state.serverStatus = res.ok
+    ? res.data
+    : {
+        configured: false,
+        url: state.settings?.serverUrl || '',
+        reachable: false,
+        authenticated: false,
+        serverDatabase: '',
+        serverUri: '',
+        adminUser: '',
+        pendingSync: false,
+        error: res.error || 'Could not check the website server.',
+      };
+  if (state.view !== 'database') return state.serverStatus;
+  renderServerPanel();
+  return state.serverStatus;
+}
+
+function renderServerPanel() {
+  const box = els.serverBox;
+  if (!box) return;
+  box.textContent = '';
+  const ss = state.serverStatus;
+  const url = ss?.url || state.settings?.serverUrl || '';
+  let badgeClass = 'offline';
+  let badgeText = 'Checking…';
+  if (ss) {
+    if (!ss.configured) {
+      badgeText = 'Not configured';
+    } else if (ss.reachable && ss.authenticated) {
+      badgeClass = 'online';
+      badgeText = 'Connected · admin verified';
+    } else if (ss.reachable) {
+      badgeText = 'Admin verification needed';
+    } else {
+      badgeText = 'Not reachable';
+    }
+  }
+
+  const refreshBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 'server-refresh', onClick: () => loadServerStatus() }, '↻ Check server');
+  const verifyBtn =
+    ss?.configured && ss?.reachable && !ss?.authenticated
+      ? h(
+          'button',
+          {
+            class: 'btn btn-primary',
+            type: 'button',
+            id: 'server-verify',
+            onClick: async () => {
+              const ok = await serverVerifyModal();
+              if (ok) {
+                renderServerPanel();
+                toast('Website server administrator verified', 'success');
+              }
+            },
+          },
+          'Verify admin'
+        )
+      : null;
+
+  const body = [];
+  if (!ss) {
+    body.push(h('p', { class: 'overview-loading' }, 'Checking the website server…'));
+  } else {
+    if (ss.configured) {
+      const rows = [h('div', {}, h('dt', {}, 'Server address'), h('dd', { id: 'server-url' }, url))];
+      if (ss.reachable && ss.authenticated) {
+        rows.push(
+          h('div', {}, h('dt', {}, 'Server database'), h('dd', { id: 'server-db' }, `${ss.serverDatabase || '—'}${ss.serverUri ? ` · ${ss.serverUri}` : ''}`)),
+          h('div', {}, h('dt', {}, 'Authorized admin'), h('dd', { id: 'server-admin' }, ss.adminUser || '—'))
+        );
+      }
+      body.push(h('dl', { class: 'db-meta-list' }, ...rows));
+    }
+    if (ss.error) body.push(h('p', { class: 'server-error', id: 'server-error' }, ss.error));
+    if (ss.configured && !ss.authenticated && ss.reachable) {
+      body.push(h('p', { class: 'server-hint' }, 'Verify your administrator password to let the desktop app update the website server database.'));
+    }
+  }
+
+  box.appendChild(
+    h(
+      'div',
+      { class: 'panel-head' },
+      h(
+        'div',
+        { class: 'db-panel-title' },
+        h('h2', { class: 'panel-title' }, 'Website server'),
+        h('span', { class: `conn-badge ${badgeClass}`, id: 'server-badge' }, h('span', { class: `db-dot ${badgeClass}` }), badgeText)
+      ),
+      h('div', { class: 'server-actions' }, refreshBtn, verifyBtn)
+    )
+  );
+  for (const node of body) box.appendChild(node);
 }
 
 async function refreshDatabaseView() {
   state.overview = null;
+  state.serverStatus = null;
   renderDatabaseView();
   const res = await window.admin.reconnect();
   applyBootstrap(res);
   if (state.view !== 'database') return;
   renderDatabaseView();
   if (state.status?.connected) loadOverview();
+  loadServerStatus();
   toast(state.status?.connected ? 'Database connection refreshed' : state.status?.error || 'Still offline', state.status?.connected ? 'success' : 'error');
 }
 
@@ -2051,6 +2366,7 @@ function renderDatabaseView() {
     uri: 'mongodb://127.0.0.1:27018',
     database: 'newswepsite',
     syncServerEnv: true,
+    serverUrl: '',
     defaults: { uri: 'mongodb://127.0.0.1:27018', database: 'newswepsite' },
     envPath: '',
     envUri: null,
@@ -2092,8 +2408,6 @@ function renderDatabaseView() {
     autocomplete: 'off',
     spellcheck: 'false',
   });
-  const syncInput = h('input', { type: 'checkbox', id: 's-sync', checked: settings.syncServerEnv !== false });
-
   const testBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 's-test', onClick: () => runTest() }, 'Test connection');
   const saveBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 's-save', onClick: () => runSave() }, 'Save & connect');
   const resetBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 's-reset', onClick: () => runReset() }, 'Restore defaults');
@@ -2147,40 +2461,67 @@ function renderDatabaseView() {
     showResult();
   });
 
+  const serverSummaryText = (s) => {
+    const dbName = s?.database || '';
+    let text = ` The running website server was switched to “${dbName}”${s && s.articles != null ? ` (${numberFmt.format(s.articles)} article${s.articles === 1 ? '' : 's'})` : ''}.`;
+    if (s && s.envUpdated === false) {
+      text += ` Warning: MONGODB_URI could not be saved in server/.env${s.warning ? ` (${s.warning})` : ''}.`;
+    } else {
+      text += ' MONGODB_URI is saved in server/.env so the server keeps using this database after a restart — no restart is needed now.';
+    }
+    return text;
+  };
+
   const runSave = guard(async () => {
     state.dbResult = null;
     showResult();
     setBusy(true, 'Connecting…');
-    const res = await window.admin.saveSettings({ uri: uriInput.value, database: dbInput.value, syncServerEnv: syncInput.checked });
+    let res = await window.admin.saveSettings({ uri: uriInput.value, database: dbInput.value });
+    if (!res.ok && res.code === 'SERVER_AUTH_REQUIRED') {
+      setBusy(false);
+      const verified = await serverVerifyModal();
+      if (!verified) {
+        state.dbResult = {
+          kind: 'error',
+          title: 'Website server not updated',
+          text: 'Administrator verification on the website server is required before the database can be changed. Nothing was changed.',
+        };
+        showResult();
+        return;
+      }
+      setBusy(true, 'Connecting…');
+      res = await window.admin.saveSettings({ uri: uriInput.value, database: dbInput.value });
+    }
     saveBtn.textContent = 'Save & connect';
     setBusy(false);
     if (!res.ok) {
       state.dbResult = { kind: 'error', title: 'Could not save connection', text: res.error };
       showResult();
+      await loadServerStatus();
       return;
     }
     if (res.data.reloginRequired) {
-      toast(`Connected to “${res.data.database}”. Sign in again with an account from that database.`, 'info');
-      setTimeout(() => location.reload(), 900);
+      toast(`Connected to “${res.data.database}”. The website server is now using it. Sign in again with an account from that database.`, 'info');
+      setTimeout(() => location.reload(), 1600);
       return;
     }
     applyBootstrap(res);
     state.overview = null;
     const d = res.data.status;
-    let text = `Connected to MongoDB ${d.version ? `v${d.version}` : ''} at ${d.uri} · database “${d.database}” (${d.articles} article${d.articles === 1 ? '' : 's'}).`;
-    if (res.data.envUpdated) {
-      text += ' MONGODB_URI was updated in server/.env — restart the API server (npm start in the server folder) so the website uses the new database.';
-    }
-    state.dbResult = { kind: 'success', title: 'Connection saved', text };
+    const text =
+      `Connected to MongoDB ${d.version ? `v${d.version}` : ''} at ${d.uri} · database “${d.database}” (${numberFmt.format(d.articles)} article${d.articles === 1 ? '' : 's'}).` +
+      serverSummaryText(res.data.server || { database: d.database });
+    state.dbResult = { kind: 'success', title: 'Connection saved and website server updated', text };
     renderDatabaseView();
     loadOverview();
-    toast('Database connection saved', 'success');
+    loadServerStatus();
+    toast('Website server updated to the new database', 'success');
   });
 
   const runReset = guard(async () => {
     const ok = await confirmModal({
       title: 'Restore default connection?',
-      message: `The app will reconnect to the local database (${settings.defaults?.uri} / ${settings.defaults?.database}) and the saved settings file will be removed.`,
+      message: `The app will reconnect to the local database (${settings.defaults?.uri} / ${settings.defaults?.database}), the running website server will switch to it, and the saved settings file will be removed.`,
       confirmLabel: 'Restore defaults',
     });
     if (!ok) return;
@@ -2188,17 +2529,35 @@ function renderDatabaseView() {
     showResult();
     setBusy(true, 'Save & connect');
     resetBtn.textContent = 'Restoring…';
-    const res = await window.admin.resetSettings();
+    let res = await window.admin.resetSettings();
+    if (!res.ok && res.code === 'SERVER_AUTH_REQUIRED') {
+      resetBtn.textContent = 'Restore defaults';
+      setBusy(false);
+      const verified = await serverVerifyModal();
+      if (!verified) {
+        state.dbResult = {
+          kind: 'error',
+          title: 'Website server not updated',
+          text: 'Administrator verification on the website server is required before the database can be changed. Nothing was changed.',
+        };
+        showResult();
+        return;
+      }
+      setBusy(true, 'Save & connect');
+      resetBtn.textContent = 'Restoring…';
+      res = await window.admin.resetSettings();
+    }
     resetBtn.textContent = 'Restore defaults';
     setBusy(false);
     if (!res.ok) {
       state.dbResult = { kind: 'error', title: 'Could not restore defaults', text: res.error };
       showResult();
+      await loadServerStatus();
       return;
     }
     if (res.data.reloginRequired) {
-      toast(`Connected to “${res.data.database}”. Sign in again with an account from that database.`, 'info');
-      setTimeout(() => location.reload(), 900);
+      toast(`Connected to “${res.data.database}”. The website server is now using it. Sign in again with an account from that database.`, 'info');
+      setTimeout(() => location.reload(), 1600);
       return;
     }
     applyBootstrap(res);
@@ -2206,12 +2565,13 @@ function renderDatabaseView() {
     const d = res.data.status;
     state.dbResult = {
       kind: 'success',
-      title: 'Default connection restored',
-      text: `Connected to local database “${d.database}” at ${d.uri}.${res.data.envUpdated ? ' server/.env was updated — restart the API server to apply.' : ''}`,
+      title: 'Default connection restored and website server updated',
+      text: `Connected to local database “${d.database}” at ${d.uri}.` + serverSummaryText(res.data.server || { database: d.database }),
     };
     renderDatabaseView();
     loadOverview();
-    toast('Default connection restored', 'success');
+    loadServerStatus();
+    toast('Default connection restored on the website server', 'success');
   });
 
   const formPanel = h(
@@ -2257,17 +2617,6 @@ function renderDatabaseView() {
         h('div', { class: 'field-hint' }, 'The database the admin app and website use. If the database does not exist yet it is created on the first saved article.')
       )
     ),
-    h(
-      'label',
-      { class: 'check-row', for: 's-sync' },
-      syncInput,
-      h(
-        'span',
-        {},
-        h('b', {}, 'Also update the website’s server/.env'),
-        h('small', {}, 'Rewrites only the MONGODB_URI line in server/.env so the API server connects to the same database. Other settings such as PORT are left untouched.')
-      )
-    ),
     h('div', { class: 'settings-actions' }, testBtn, h('span', { class: 'actions-spacer' }), resetBtn, saveBtn),
     resultBox,
     h(
@@ -2277,12 +2626,13 @@ function renderDatabaseView() {
       h(
         'p',
         {},
-        'Save & connect tests the address first and only switches if the connection succeeds. Only an administrator account can change these settings; regular users never see this page. The choice is stored on this computer in settings.json, so the admin app reconnects to it every time it starts. The website reads server/.env when its API server starts — restart it after changing the connection to apply the change to the public site.'
+        'Save & connect checks that the address is reachable, then asks the running website server to switch to the new database before the desktop app commits the change. Only an active administrator account can authorize this: the desktop app signs in to the server with your administrator password, and the server re-checks the account on every request. The server switches its live connection immediately and rewrites only the MONGODB_URI line in server/.env (other settings such as PORT are left untouched), so no restart is needed. The choice is stored on this computer in settings.json, so the admin app reconnects to it every time it starts.'
       )
     ),
     h(
       'dl',
       { class: 'db-meta-list' },
+      h('div', {}, h('dt', {}, 'Website server'), h('dd', { id: 'meta-server-url' }, settings.serverUrl || '—')),
       h('div', {}, h('dt', {}, 'Admin settings file'), h('dd', {}, settings.settingsFile || '—')),
       h('div', {}, h('dt', {}, 'Website env file'), h('dd', {}, settings.envPath || '—')),
       h(
@@ -2300,6 +2650,9 @@ function renderDatabaseView() {
     )
   );
 
+  // --- website server panel ---
+  els.serverBox = h('section', { class: 'panel db-panel', id: 'server-panel' });
+
   // --- overview panel ---
   els.overviewBox = h('div', { class: 'overview-box', id: 'db-overview' });
   const overviewPanel = h(
@@ -2310,8 +2663,10 @@ function renderDatabaseView() {
   );
 
   viewRoot.appendChild(formPanel);
+  viewRoot.appendChild(els.serverBox);
   viewRoot.appendChild(overviewPanel);
   showResult();
+  renderServerPanel();
   renderOverview();
 }
 

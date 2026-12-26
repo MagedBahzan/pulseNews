@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('admin', {
   authStatus: () => ipcRenderer.invoke('admin:auth:status'),
   authReconnect: () => ipcRenderer.invoke('admin:auth:reconnect'),
+  authTestConnection: (payload) => ipcRenderer.invoke('admin:auth:testConnection', payload),
+  authConnect: (payload) => ipcRenderer.invoke('admin:auth:connect', payload),
   setupAccount: (payload) => ipcRenderer.invoke('admin:auth:setup', payload),
   login: (payload) => ipcRenderer.invoke('admin:auth:login', payload),
   lock: () => ipcRenderer.invoke('admin:auth:lock'),
@@ -20,6 +22,8 @@ contextBridge.exposeInMainWorld('admin', {
   testSettings: (payload) => ipcRenderer.invoke('admin:settings:test', payload),
   saveSettings: (payload) => ipcRenderer.invoke('admin:settings:save', payload),
   resetSettings: () => ipcRenderer.invoke('admin:settings:reset'),
+  serverStatus: () => ipcRenderer.invoke('admin:server:status'),
+  serverVerify: (payload) => ipcRenderer.invoke('admin:server:verify', payload),
   dbOverview: () => ipcRenderer.invoke('admin:db:overview'),
   listUsers: () => ipcRenderer.invoke('admin:users:list'),
   createUser: (payload) => ipcRenderer.invoke('admin:users:create', payload),

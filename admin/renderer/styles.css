@@ -1164,6 +1164,31 @@ select.input {
   margin: 16px 0 0;
 }
 
+.server-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.server-actions .btn {
+  white-space: nowrap;
+}
+
+.server-error {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #8f1122;
+}
+
+.server-hint {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .settings-actions {
   display: flex;
   align-items: center;
@@ -1856,6 +1881,31 @@ select.input {
 
 .auth-panel-single {
   grid-template-columns: minmax(0, 430px);
+}
+
+.auth-panel-db {
+  width: min(540px, 100%);
+}
+
+.auth-panel-db.auth-panel-single {
+  grid-template-columns: minmax(0, 540px);
+}
+
+.auth-db-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.auth-db-actions .btn {
+  padding-left: 8px;
+  padding-right: 8px;
+  white-space: nowrap;
+}
+
+.auth-panel-db .auth-error {
+  margin-bottom: 14px;
 }
 
 .auth-side {

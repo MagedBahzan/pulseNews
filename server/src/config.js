@@ -20,12 +20,20 @@ const toBool = (value, fallback) => {
   return /^(1|true|yes|on)$/i.test(String(value).trim());
 };
 
+const port = toInt(process.env.PORT, 5000);
+const host = process.env.HOST || '127.0.0.1';
+const localHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+
 export const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
   isProduction: process.env.NODE_ENV === 'production',
 
-  port: toInt(process.env.PORT, 5000),
-  host: process.env.HOST || '127.0.0.1',
+  port,
+  host,
+  // Base URL the desktop admin app uses to update the running website server.
+  serverUrl: (process.env.SERVER_URL || `http://${localHost}:${port}`).trim().replace(/\/+$/, ''),
+  // Optional fixed signing secret for admin API tokens; otherwise a random one is stored in server/.admin-secret.
+  adminSessionSecret: (process.env.ADMIN_SESSION_SECRET || '').trim(),
   trustProxy: (process.env.TRUST_PROXY || '').trim(),
 
   // Local MongoDB server installed on this machine (managed separately with MongoDB Compass).

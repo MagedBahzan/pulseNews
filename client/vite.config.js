@@ -20,6 +20,7 @@ function apiPort() {
 }
 
 // Strict CSP only on production bundles; Vite's dev client relies on inline scripts.
+// frame-ancestors is omitted on purpose: browsers ignore it in <meta> and the server sends X-Frame-Options: DENY.
 const CSP = [
   "default-src 'self'",
   "script-src 'self'",
@@ -30,7 +31,6 @@ const CSP = [
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
-  "frame-ancestors 'none'",
 ].join('; ');
 
 function cspPlugin() {

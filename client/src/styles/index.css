@@ -669,6 +669,12 @@ a.badge-onimage:hover {
   color: var(--muted);
 }
 
+.side-empty {
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .category-list {
   list-style: none;
   padding: 0;
