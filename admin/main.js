@@ -3,16 +3,15 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MongoClient, ObjectId } from 'mongodb';
-import { startLocalMongo, LOCAL_PORT, DB_PATH } from '../server/src/localMongo.js';
 import { config as serverConfig } from '../server/src/config.js';
 import { CATEGORIES } from '../server/src/data/articles.js';
 import { createUserService } from './users.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ENV_PATH = path.resolve(__dirname, '..', 'server', '.env');
-const DEFAULT_DB_NAME = serverConfig.localDbName;
+const DEFAULT_DB_NAME = serverConfig.defaultDbName;
 const SITE_URL = serverConfig.siteUrl;
-const DEFAULT_SERVER_URI = `mongodb://127.0.0.1:${LOCAL_PORT}`;
+const DEFAULT_SERVER_URI = serverConfig.mongoDefaultUri;
 const ARTICLE_COLUMNS = 'articles';
 const MAX_GALLERY = 12;
 const SESSION_IDLE_MS = 16 * 60 * 1000;
@@ -102,9 +101,6 @@ function fullUriFor(target) {
   return `${base}/${target.database}${query ? `?${query}` : ''}`;
 }
 
-const isDefaultLocal = (serverUri) =>
-  new RegExp(`^mongodb://(127\\.0\\.0\\.1|localhost):${LOCAL_PORT}(?:[/?].*)?$`, 'i').test(serverUri);
-
 function defaultConfig() {
   const envUri = serverConfig.mongoUri;
   if (envUri) {
@@ -193,22 +189,16 @@ async function openClient(serverUri, timeout = 2500) {
   }
 }
 
-async function connectTo(target, { autostart = true } = {}) {
+async function connectTo(target) {
   let newClient;
   try {
     newClient = await openClient(target.serverUri);
   } catch (err) {
-    if (autostart && isDefaultLocal(target.serverUri) && serverConfig.mongoAutostart) {
-      console.log(`[admin] could not reach ${displayHost(target.serverUri)}; starting local MongoDB on 127.0.0.1:${LOCAL_PORT} (dbpath: ${DB_PATH})...`);
-      try {
-        await startLocalMongo();
-        newClient = await openClient(target.serverUri);
-      } catch (startErr) {
-        throw new Error(`Could not start local MongoDB: ${startErr.message}`);
-      }
-    } else {
-      throw err;
-    }
+    throw new Error(
+      `Could not reach MongoDB at ${displayHost(target.serverUri)}. ` +
+        'Make sure your local MongoDB server is running (you can check it in MongoDB Compass), ' +
+        `then try again. (${err.code || err.message})`
+    );
   }
 
   const newDb = newClient.db(target.database);
@@ -226,7 +216,7 @@ async function connectDB() {
   try {
     await connectTo(config);
   } catch (err) {
-    lastDbError = `Could not reach ${displayHost(config.serverUri)} (${err.code || err.message})`;
+    lastDbError = err.message || `Could not reach ${displayHost(config.serverUri)}`;
     console.error('[admin] database unavailable:', lastDbError);
   }
 }
@@ -425,9 +415,7 @@ async function status(ctx = {}) {
     uri: displayHost(config.serverUri),
     serverUri: config.serverUri,
     database: config.database,
-    port: LOCAL_PORT,
     version: mongoVersion,
-    dbPath: DB_PATH,
   };
   try {
     const conn = requireDb();
@@ -570,12 +558,12 @@ function registerIpc() {
   }));
 
   ipcMain.handle('admin:auth:setup', authHandler(async (payload) => {
-    if (!db) throw new Error(lastDbError || 'Database is not connected. Check MONGODB_URI in server/.env.');
+    if (!db) throw new Error(lastDbError || 'Database is not connected. Make sure your local MongoDB server is running, then retry.');
     return unlock(await users.setup(payload));
   }));
 
   ipcMain.handle('admin:auth:login', authHandler(async (payload) => {
-    if (!db) throw new Error(lastDbError || 'Database is not connected. Check MONGODB_URI in server/.env.');
+    if (!db) throw new Error(lastDbError || 'Database is not connected. Make sure your local MongoDB server is running, then retry.');
     return unlock(await users.login(payload));
   }));
 
@@ -605,12 +593,11 @@ function registerIpc() {
       try {
         testClient = await openClient(target.serverUri, 3000);
       } catch (err) {
-        if (isDefaultLocal(target.serverUri) && serverConfig.mongoAutostart) {
-          await startLocalMongo();
-          testClient = await openClient(target.serverUri, 3000);
-        } else {
-          throw err;
-        }
+        throw new Error(
+          `Could not reach MongoDB at ${displayHost(target.serverUri)}. ` +
+            'Make sure your local MongoDB server is running (you can check it in MongoDB Compass), ' +
+            `then try again. (${err.code || err.message})`
+        );
       }
       const testDb = testClient.db(target.database);
       const [info, articles, collections, dbList] = await Promise.all([

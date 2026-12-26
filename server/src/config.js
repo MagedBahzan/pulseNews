@@ -28,11 +28,10 @@ export const config = {
   host: process.env.HOST || '127.0.0.1',
   trustProxy: (process.env.TRUST_PROXY || '').trim(),
 
-  mongoUri: (process.env.MONGODB_URI || '').trim(),
-  mongoAutostart: toBool(process.env.MONGODB_AUTOSTART, true),
-  mongoPort: toInt(process.env.MONGO_PORT, 27018),
-  localDbName: (process.env.MONGO_DB || 'newswepsite').trim(),
-  memoryMongoVersion: (process.env.MONGOMS_VERSION || '7.0.14').trim(),
+  // Local MongoDB server installed on this machine (managed separately with MongoDB Compass).
+  mongoUri: (process.env.MONGODB_URI || 'mongodb://127.0.0.1:27018/newswepsite').trim(),
+  mongoDefaultUri: 'mongodb://127.0.0.1:27018',
+  defaultDbName: 'newswepsite',
   seedOnEmpty: toBool(process.env.SEED_ON_EMPTY, true),
 
   clientOrigins: (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')

@@ -494,7 +494,7 @@ function renderDbErrorScreen(info) {
           h(
             'p',
             { class: 'auth-sub' },
-            'Accounts and articles are stored in MongoDB. Make sure the database server is running, then retry.'
+            'Accounts and articles are stored in your local MongoDB database. Make sure the MongoDB server is running (you can check it in MongoDB Compass), then retry.'
           ),
           errEl,
           retryBtn,
@@ -502,7 +502,7 @@ function renderDbErrorScreen(info) {
             'p',
             { class: 'auth-foot' },
             h('span', { class: 'auth-foot-dot', 'aria-hidden': 'true' }),
-            'Local MongoDB runs on port 27018 · connection is set in server/.env'
+            'Local MongoDB is managed with MongoDB Compass · connection is set in server/.env'
           )
         )
       )
@@ -2066,7 +2066,7 @@ function renderDatabaseView() {
       'div',
       {},
       h('h1', { class: 'view-title' }, 'Database'),
-      h('p', { class: 'view-sub' }, 'Connection settings, storage usage and databases on this server.')
+      h('p', { class: 'view-sub' }, 'Administrators only · Connection settings, storage usage and databases on this server.')
     ),
     h('button', { class: 'btn btn-ghost', type: 'button', id: 'db-refresh', onClick: refreshDatabaseView }, '↻ Refresh status')
   );
@@ -2246,7 +2246,7 @@ function renderDatabaseView() {
         h(
           'div',
           { class: 'field-hint' },
-          'MongoDB server address, e.g. mongodb://127.0.0.1:27018 (local), mongodb://user:pass@host:27017 (remote), or mongodb+srv://… (Atlas). The local server on port 27018 is started automatically when selected.'
+          'MongoDB server address, e.g. mongodb://127.0.0.1:27018 (local MongoDB on this computer), mongodb://user:pass@host:27017 (remote), or mongodb+srv://… (Atlas). The local database runs as a separate service on this machine and is managed with MongoDB Compass; the app only connects to it.'
         )
       ),
       h(
@@ -2277,7 +2277,7 @@ function renderDatabaseView() {
       h(
         'p',
         {},
-        'Save & connect tests the address first and only switches if the connection succeeds. The choice is stored on this computer in settings.json, so the admin app reconnects to it every time it starts. The website reads server/.env when its API server starts — restart it after changing the connection to apply the change to the public site.'
+        'Save & connect tests the address first and only switches if the connection succeeds. Only an administrator account can change these settings; regular users never see this page. The choice is stored on this computer in settings.json, so the admin app reconnects to it every time it starts. The website reads server/.env when its API server starts — restart it after changing the connection to apply the change to the public site.'
       )
     ),
     h(

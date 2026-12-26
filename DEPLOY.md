@@ -31,8 +31,9 @@ SEED_ON_EMPTY=true
 خطوات التشغيل:
 
 ```bash
-# 1. قاعدة البيانات المحلية (تُشغَّل تلقائياً عند بدء الخادم إن لم تكن تعمل)
-cd server && npm run mongo
+# 1. قاعدة البيانات المحلية تعمل كخدمة Windows مستقلة باسم "MongoDB"
+#    (تعمل تلقائياً مع بدء الجهاز، ويمكن إدارتها عبر MongoDB Compass)
+#    تحقق منها: sc query MongoDB  أو افتح Compass على mongodb://127.0.0.1:27018
 
 # 2. الخادم — يقدّم الـ API والموقع المبنى معاً على http://127.0.0.1:5001
 cd server && npm start
@@ -44,6 +45,30 @@ cd client && npm run dev
 cd admin && npm start
 ```
 
+### قاعدة البيانات المحلية (MongoDB + Compass)
+
+المشروع لا يحتوي على قاعدة بيانات مدمجة ولا يشغّل `mongod` بنفسه. قاعدة البيانات هي
+تثبيت MongoDB محلي مستقل على الجهاز:
+
+- **الخدمة:** Windows Service باسم `MongoDB` — نوع البدء تلقائي (`Automatic`).
+- **المسار:** `C:\Program Files\MongoDB\Server\7.0\`
+  - البرنامج: `bin\mongod.exe`
+  - الإعداد: `bin\mongod.cfg`
+  - البيانات: `data\`
+  - السجلات: `log\mongod.log`
+- **المنفذ:** `27018` على `127.0.0.1` (المنفذ الافتراضي 27017 مشغول بخدمة أخرى على هذا الجهاز).
+- **MongoDB Compass:** اتصل بالعنوان `mongodb://127.0.0.1:27018` لتصفح قاعدة `newswepsite`
+  وإدارة البيانات مباشرة.
+- **أوامر الخدمة (PowerShell كمسؤول):**
+  ```powershell
+  Get-Service MongoDB      # الحالة
+  Start-Service MongoDB    # تشغيل
+  Stop-Service MongoDB     # إيقاف
+  Restart-Service MongoDB  # إعادة تشغيل
+  ```
+- الخادم وتطبيق الإدارة يتصلان بهذه الخدمة عبر `MONGODB_URI` في `server/.env`، وإذا كانت
+  الخدمة متوقفة يظهر خطأ واضح يطلب تشغيل MongoDB (لا يوجد تشغيل تلقائي ولا قاعدة في الذاكرة).
+
 > `SERVE_CLIENT=true` يجعل الخادم يقدّم `client/dist` على نفس المنفذ، فيكفي فتح
 > `http://127.0.0.1:5001` لتشغيل الموقع كاملاً بدون Vite.
 
@@ -51,16 +76,18 @@ cd admin && npm start
 
 ## 2) تغيير قاعدة البيانات
 
-عدّل سطراً واحداً في `server/.env`:
+**من تطبيق سطح المكتب:** تبويب **Database** متاح للمستخدم المسؤول (`admin`) فقط.
+غيّر Connection URI و/أو اسم قاعدة البيانات ثم اضغط **Test connection** و**Save & connect**.
+بعد نجاح الاتصال يُطلب تسجيل الدخول من جديد لأن حسابات المستخدمين محفوظة داخل قاعدة البيانات نفسها.
+المستخدم العادي لا يرى التبويب ولا يستطيع تنفيذ أي عملية تغيير للاتصال (الصلاحية مفروضة في العملية الرئيسية).
+
+**أو يدوياً من `server/.env`:**
 
 ```ini
 MONGODB_URI=mongodb+srv://USER:PASSWORD@cluster0.example.mongodb.net/newswepsite
-MONGODB_AUTOSTART=false
 ```
 
-- `MONGODB_AUTOSTART=false` يمنع تشغيل MongoDB المحلي نهائياً.
-- في وضع `NODE_ENV=production` لا يوجد أي fallback لقاعدة بيانات في الذاكرة؛ إذا تعذّر
-  الاتصال يتوقف الخادم فوراً برسالة واضحة.
+- لا يوجد أي fallback لقاعدة بيانات في الذاكرة؛ إذا تعذّر الاتصال يتوقف الخادم فوراً برسالة واضحة.
 - تطبيق الإدارة يقرأ نفس `MONGODB_URI` تلقائياً من `server/.env`، فقط أعد تشغيله بعد التعديل.
 - أسماء المستخدمين وكلمات المرور في الرابط تُخفى تلقائياً من سجلات الخادم.
 
@@ -70,12 +97,12 @@ MONGODB_AUTOSTART=false
 
 ### أ. المتطلبات على السيرفر
 - Node.js 20 أو أحدث
-- MongoDB (Atlas أو خادم MongoDB مؤمَّن) — أو استخدم النسخة المحلية للتجربة فقط
+- MongoDB (Atlas أو خادم MongoDB مؤمَّن) — أو تثبيت MongoDB محلي على السيرفر
 - Nginx + شهادة TLS (Let's Encrypt مثلاً)
 - PM2 (اختياري لكن مُستحسن): `npm i -g pm2`
 
 ### ب. رفع الملفات
-ارفع المشروع كاملاً **بدون** `node_modules` و`server/data` و`server/bin` و`client/dist`
+ارفع المشروع كاملاً **بدون** `node_modules` و`client/dist`
 (يمكن استخدام git باستمكان `.gitignore` الجاهز)، أو ارفعها ثم نفّذ:
 
 ```bash
@@ -94,7 +121,6 @@ TRUST_PROXY=1
 
 # ← استبدل مسار قاعدة البيانات
 MONGODB_URI=mongodb+srv://USER:PASSWORD@cluster0.example.mongodb.net/newswepsite
-MONGODB_AUTOSTART=false
 
 # ← استبدل الدومين
 CLIENT_ORIGIN=https://your-domain.com
@@ -108,9 +134,8 @@ RATE_LIMIT_MAX=120
 القيم التي تتغير عند النشر:
 | المتغير | قيمته على السيرفر | السبب |
 | --- | --- | --- |
-| `NODE_ENV` | `production` | تعطيل تفاصيل الأخطاء والـ fallback في الذاكرة |
+| `NODE_ENV` | `production` | تعطيل تفاصيل الأخطاء الداخلية |
 | `MONGODB_URI` | رابط قاعدة البيانات الحقيقية | مصدر البيانات |
-| `MONGODB_AUTOSTART` | `false` | لا تشغيل MongoDB محلي |
 | `CLIENT_ORIGIN` | `https://your-domain.com` | يسمح فقط لدومينك باستدعاء الـ API |
 | `SITE_URL` | `https://your-domain.com` | الرابط الذي يفتحه تطبيق الإدارة |
 | `TRUST_PROXY` | `1` | قراءة IP العميل الحقيقي خلف Nginx |
@@ -182,7 +207,6 @@ curl -s -o /dev/null -w "%{http_code}" https://your-domain.com/api/nope  # 404 J
 - `server/src/config.js` — المصدر الوحيد لقراءة المتغيرات (يحمّل `server/.env` من أي مجلد تشغيل).
 - `server/src/index.js` — الخادم: الأمان، CORS، تحديد المعدل، تقديم الموقع المبنى.
 - `server/src/db.js` — الاتصال بقاعدة البيانات مع إخفاء بيانات الاعتماد من السجلات.
-- `server/src/localMongo.js` — تشغيل MongoDB المحلي (للتطوير فقط).
 - `client/vite.config.js` — بروكسي التطوير و`CSP` في بناء الإنتاج (يقرأ المنفذ من `server/.env`).
 - `admin/main.js` — يقرأ إعدادات قاعدة البيانات والموقع من `server/.env`، ويفرض الصلاحيات على كل عمليات IPC.
 - `admin/auth.js` — تشفير كلمات المرور (`scrypt`) والتحقق من أسماء المستخدمين وكلمات المرور.

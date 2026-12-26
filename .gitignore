@@ -3,7 +3,5 @@ dist/
 .env
 .env.local
 *.log
-server/data/
-server/bin/
 .DS_Store
 Thumbs.db
