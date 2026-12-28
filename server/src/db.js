@@ -8,7 +8,7 @@ export function redactUri(uri) {
   return String(uri).replace(/^(mongodb(?:\+srv)?:\/\/)[^@/\s]+@/i, '$1***@');
 }
 
-function redactMessage(message) {
+export function redactMessage(message) {
   return String(message).replace(/(mongodb(?:\+srv)?:\/\/)[^@\s]+@/gi, '$1***@');
 }
 

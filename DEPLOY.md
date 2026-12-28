@@ -146,8 +146,17 @@ cd server && npm ci --omit=dev
 cd ../client && npm ci && npm run build
 ```
 
+> **لا ترفع الملفات السرية إطلاقاً:** `server/.env` و`server/.admin-secret` و`server/.owner-enrollment` وخزانة المالك
+> `owner-vault.json` مستثناة في `.gitignore`. عند الرفع اليدوي (rsync/سطر أوامر) لا ترفع هذه الملفات ولا مجلد
+> `node_modules`؛ ارفع الكود فقط ثم أنشئ `server/.env` على السيرفر. لا تجعل جذر Nginx أو أي خادم ملفات يشير إلى
+> جذر المشروع؛ اقتصر على `client/dist` فقط.
+
 ### ج. إعداد `server/.env` على السيرفر
-انسخ `server/.env.example` إلى `server/.env` ثم عدّل القيم التالية:
+انسخ `server/.env.example` إلى `server/.env` ثم عدّل القيم التالية، واضبط صلاحيات الملف ليكون للمالك فقط:
+
+```bash
+chmod 600 server/.env
+```
 
 ```ini
 PORT=5000
@@ -205,6 +214,8 @@ nginx -t && systemctl reload nginx
 ```
 الوضع الافتراضي (Option A) يوجّه الطلبات إلى Node على `127.0.0.1:5000` (يقدّم الـ API والموقع معاً).
 أما Option B فتترك Nginx يقدّم `client/dist` (يتطلب `SERVE_CLIENT=false`).
+يتضمن القالب حجب الملفات المخفية (`/.env` وما شابه) والمجلدات الداخلية (`server/` و`admin/` و`docs/` و`deploy/`)،
+كما يحجب الخادم نفسه هذه المسارات في وضع تقديم الموقع المدمج.
 
 ### و. الجدار الناري
 افتح فقط المنفذين 80 و443. منفذ الخادم `5000` (أو ما تحدده في `PORT`) يبقى على `127.0.0.1` ولا يُفتح للخارج.
@@ -259,6 +270,8 @@ curl -s -o /dev/null -w "%{http_code}" https://your-domain.com/api/studio/users 
   ← `pm2 restart newswepsite` ← في `admin` نفّذ `npm ci` إن تغيّرت التبعيات.
 - **الملفات السرية (غير مرفوعة في git):** `server/.env` و`server/.admin-secret` و`server/.owner-enrollment`
   وخزانة المالك `owner-vault.json` و`settings.json`. لا تشارك `.env` أو `.admin-secret` أو الخزانة مع أحد.
+  على لينكس/السيرفر يضبط الخادم صلاحيات هذه الملفات إلى `0600` تلقائياً عند القراءة/الكتابة، لكن إنشاؤها يدوياً
+  على السيرفر يتطلب `chmod 600 server/.env` (و`.admin-secret` إن أنشأته يدوياً) مرة واحدة.
   عند النشر على أكثر من نسخة من الخادم استخدم `ADMIN_SESSION_SECRET` ثابتاً حتى تتشارك النسخ نفس مفتاح
   توقيع الجلسات (تبقى رموز الأعضاء والمالك صالحة بين النسخ).
 

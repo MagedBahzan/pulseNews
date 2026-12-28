@@ -8,6 +8,7 @@ import {
   switchDatabase,
   writeMongoUriToEnv,
   redactUri,
+  redactMessage,
   requireDb,
 } from '../db.js';
 import { authenticate, requireOwner, requireReviewer } from '../middleware.js';
@@ -116,7 +117,11 @@ router.delete('/articles/:id', requireOwner, async (req, res, next) => {
 
 router.get('/users', requireOwner, async (req, res, next) => {
   try {
-    res.json({ items: await listMembers(), currentId: req.user.id });
+    res.json({
+      items: await listMembers(),
+      currentId: req.user.id,
+      owner: { id: req.user.id, username: req.user.username, role: 'owner', active: true, protected: true },
+    });
   } catch (err) {
     next(err);
   }
@@ -176,7 +181,7 @@ async function testTarget(target) {
         .catch(() => 0),
     ]);
     return {
-      serverUri: target.serverUri,
+      serverUri: redactUri(target.serverUri),
       database: target.database,
       displayHost: displayHost(target.serverUri),
       version: info?.version || null,
@@ -199,7 +204,7 @@ router.post('/database/test', requireOwner, async (req, res, next) => {
       return res.status(400).json({ message: err.message });
     }
     const result = await testTarget(target).catch((err) => {
-      throw Object.assign(new Error(err.message), { status: 400 });
+      throw Object.assign(new Error(redactMessage(err.message)), { status: 400 });
     });
     return res.json(result);
   } catch (err) {

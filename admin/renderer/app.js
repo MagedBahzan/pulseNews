@@ -57,8 +57,8 @@ const WEAK_PASSWORDS = new Set([
 
 const ROLE_LABELS = {
   owner: 'Owner · Responsible manager',
-  moderator: 'Moderator · Content review',
-  writer: 'Writer',
+  moderator: 'Moderator · Supervisor',
+  writer: 'Content writer',
 };
 
 const state = {
@@ -88,6 +88,7 @@ const els = {};
 
 const isOwner = () => state.user?.role === 'owner';
 const canReview = () => state.user?.role === 'owner' || state.user?.role === 'moderator';
+const isProtectedOwner = (user) => user?.role === 'owner' || user?.protected === true || String(user?.id || '').startsWith('owner:');
 
 // Returns false (and reloads to the sign-in screen) when the main process rejected the session.
 function ensureSession(res) {
@@ -808,10 +809,11 @@ function renderAuth(info = {}) {
     'Owner account and private key stay in an encrypted vault on this computer',
     'Only the owner public key is enrolled on the website server',
     'Only one owner is allowed — no account in the database can be given the owner role',
+    'The owner account is permanent — it cannot be deleted, disabled, or have its role changed',
   ];
   const memberPoints = [
     'Moderators review, publish and edit articles',
-    'Writers submit their own articles for approval',
+    'Content writers submit their own articles for approval',
     'Team accounts live in the website database; the owner is never stored there',
   ];
   const isSetup = mode === 'owner' && canEnroll && !vaultExists;
@@ -1747,7 +1749,7 @@ function renderUsersView() {
         h(
           'p',
           {},
-          'The owner (responsible manager) is unique: the owner account lives only in the encrypted vault on the owner’s computer and is never stored in the website database, so the owner role cannot be assigned to any account listed here. Moderators review, approve, reject and publish submitted articles and can edit any article. Writers write new articles and edit only their own — every submission, and every change to a published article, needs owner or moderator approval before it appears on the website. Only the owner can delete articles, manage users or change database settings. Changing a member’s role, disabling them or resetting their password signs them out everywhere.'
+          'The owner (responsible manager) is unique and permanent: the owner account lives only in the encrypted vault on the owner’s computer and is never stored in the website database, so it cannot be deleted, disabled, or have its role changed, and the owner role cannot be assigned to any team account. Team accounts can only have one of two roles: Content writer (writes new articles and edits only their own — every submission, and every change to a published article, needs owner or moderator approval before it appears on the website) or Moderator (supervisor: reviews, approves, rejects and publishes submitted articles and can edit any article). Only the owner can create, edit, disable, delete or reset passwords for team accounts — writers and moderators cannot change any user account data. Only the owner can delete articles, manage users or change database settings. Changing a member’s role, disabling them or resetting their password signs them out everywhere.'
         )
       ),
       els.usersBody
@@ -1775,7 +1777,10 @@ function renderUsersBody() {
     return;
   }
   const users = state.users || [];
-  if (!users.length) {
+  const rows = [];
+  if (isOwner() && state.user) rows.push(ownerRow(state.user));
+  for (const user of users) rows.push(userRow(user));
+  if (!rows.length) {
     body.appendChild(h('p', { class: 'overview-loading' }, 'No users yet.'));
     return;
   }
@@ -1791,13 +1796,56 @@ function renderUsersBody() {
           {},
           h('tr', {}, ['User', 'Role', 'Status', 'Last sign-in', 'Actions'].map((label) => h('th', {}, label)))
         ),
-        h('tbody', { id: 'users-tbody' }, users.map(userRow))
+        h('tbody', { id: 'users-tbody' }, rows)
+      )
+    )
+  );
+}
+
+// The owner row is informational only: it is rendered without any role select, toggle, reset or delete control.
+function ownerRow(owner) {
+  const username = owner.username || 'Owner';
+  return h(
+    'tr',
+    { class: 'user-row-owner', dataset: { role: 'owner', username, protected: 'true' }, 'aria-label': 'Protected owner account' },
+    h(
+      'td',
+      {},
+      h(
+        'div',
+        { class: 'user-cell' },
+        h('span', { class: 'account-avatar', 'aria-hidden': 'true' }, username.slice(0, 1).toUpperCase()),
+        h(
+          'div',
+          {},
+          h(
+            'div',
+            { class: 'user-name' },
+            h('b', {}, username),
+            h('span', { class: 'badge badge-you' }, 'You'),
+            h('span', { class: 'badge badge-owner' }, 'Owner')
+          ),
+          h('div', { class: 'user-created' }, 'Protected account · stored in the local encrypted vault, never in the website database')
+        )
+      )
+    ),
+    h('td', {}, h('span', { class: 'owner-role-lock', dataset: { action: 'protected-role' } }, ROLE_LABELS.owner)),
+    h('td', {}, h('span', { class: 'badge badge-active' }, 'Active · Permanent')),
+    h('td', {}, 'Local vault'),
+    h(
+      'td',
+      {},
+      h(
+        'span',
+        { class: 'owner-lock-note', dataset: { action: 'protected' } },
+        'Protected — cannot be deleted, disabled or have its role changed'
       )
     )
   );
 }
 
 function userRow(user) {
+  if (isProtectedOwner(user)) return ownerRow(user);
   const self = user.id === state.currentUserId;
   const roleSelect = h(
     'select',
@@ -1808,7 +1856,7 @@ function userRow(user) {
       title: self ? 'You cannot change your own role' : 'Change role',
       'aria-label': `Role for ${user.username}`,
     },
-    h('option', { value: 'writer', selected: user.role === 'writer' }, 'Writer'),
+    h('option', { value: 'writer', selected: user.role === 'writer' }, 'Content writer'),
     h('option', { value: 'moderator', selected: user.role === 'moderator' }, 'Moderator')
   );
   roleSelect.addEventListener('change', () => changeUserRole(user, roleSelect.value));
@@ -1881,7 +1929,7 @@ async function loadUsers() {
 }
 
 async function changeUserRole(user, role) {
-  if (role === user.role || !isOwner()) return;
+  if (role === user.role || !isOwner() || isProtectedOwner(user)) return;
   const res = await window.admin.updateUser({ id: user.id, role });
   if (!ensureSession(res)) return;
   if (!res.ok) {
@@ -1889,12 +1937,12 @@ async function changeUserRole(user, role) {
     renderUsersBody();
     return;
   }
-  toast(`${user.username} is now ${role === 'moderator' ? 'a moderator' : 'a writer'}`, 'success');
+  toast(`${user.username} is now ${role === 'moderator' ? 'a moderator (supervisor)' : 'a content writer'}`, 'success');
   await loadUsers();
 }
 
 async function toggleUserActive(user) {
-  if (!isOwner()) return;
+  if (!isOwner() || isProtectedOwner(user)) return;
   const res = await window.admin.updateUser({ id: user.id, active: !user.active });
   if (!ensureSession(res)) return;
   if (!res.ok) {
@@ -1906,7 +1954,7 @@ async function toggleUserActive(user) {
 }
 
 async function deleteUser(user) {
-  if (!isOwner()) return;
+  if (!isOwner() || isProtectedOwner(user)) return;
   const ok = await confirmModal({
     title: 'Delete this user?',
     message: `“${user.username}” will be removed from the website database and can no longer sign in. Articles they wrote stay in the database.`,
@@ -1965,8 +2013,8 @@ function openAddUserModal() {
     const roleSelect = h(
       'select',
       { class: 'input', id: 'nu-role' },
-      h('option', { value: 'writer', selected: true }, 'Writer — writes articles, submissions need approval'),
-      h('option', { value: 'moderator' }, 'Moderator — reviews, approves and publishes articles')
+      h('option', { value: 'writer', selected: true }, 'Content writer — writes articles, submissions need approval'),
+      h('option', { value: 'moderator' }, 'Moderator (supervisor) — reviews, approves and publishes articles')
     );
     const errEl = h('div', { class: 'modal-error', id: 'nu-error', role: 'alert' });
     const okBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'nu-ok' }, 'Create user');
@@ -2029,7 +2077,7 @@ function openAddUserModal() {
         { class: 'modal-field' },
         h('label', { class: 'field-label', for: 'nu-role' }, 'Role'),
         roleSelect,
-        h('p', { class: 'field-hint' }, 'New accounts get the Writer role unless you choose Moderator. The owner role cannot be assigned — there is only one owner, stored in the local vault.'),
+        h('p', { class: 'field-hint' }, 'New accounts get the Content writer role unless you choose Moderator (supervisor). The owner role cannot be assigned — there is only one permanent owner, stored in the local vault. Members cannot change any user account data.'),
       ),
       errEl
     );
@@ -2068,7 +2116,7 @@ function openAddUserModal() {
 }
 
 function openResetPasswordModal(user) {
-  if (!isOwner()) return;
+  if (!isOwner() || isProtectedOwner(user)) return;
   return new Promise((resolve) => {
     const close = (result) => {
       overlay.remove();

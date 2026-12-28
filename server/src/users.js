@@ -11,6 +11,9 @@ import {
 
 const USERS_COLLECTION = 'users';
 const ASSIGNABLE_ROLES = ['moderator', 'writer'];
+// Roles that may exist on member documents in the database (admin/user are legacy values migrated on startup).
+const MEMBER_STORED_ROLES = ['admin', 'user', ...ASSIGNABLE_ROLES];
+const OWNER_PROTECTED_MESSAGE = 'The owner account cannot be modified, disabled, or deleted.';
 const indexedDbs = new WeakSet();
 const iso = (d) => (d instanceof Date ? d.toISOString() : d ? new Date(d).toISOString() : null);
 
@@ -68,6 +71,20 @@ export async function findUserDocById(id) {
   return collection().findOne({ _id: parseUserId(id) });
 }
 
+// The owner is never an editable member: refuse its synthetic id and any database row that is not a team member.
+async function findMutableMember(id) {
+  if (typeof id === 'string' && id.startsWith('owner:')) {
+    throw httpError(OWNER_PROTECTED_MESSAGE, 403);
+  }
+  const target = await findUserDocById(id);
+  if (!target) throw httpError('User not found.', 404);
+  if (normalizeRole(target.role) === 'owner') throw httpError(OWNER_PROTECTED_MESSAGE, 403);
+  if (!MEMBER_STORED_ROLES.includes(target.role)) {
+    throw httpError('This account is not a team member account. Contact the owner.', 403);
+  }
+  return target;
+}
+
 export async function verifyMemberCredentials({ username, password } = {}) {
   await ensureUserIndexes();
   const cleanUsername = normalizeUsername(username);
@@ -85,6 +102,9 @@ export async function verifyMemberCredentials({ username, password } = {}) {
     throw httpError('Invalid username or password.', 401);
   }
   if (doc.active === false) throw httpError('This account is disabled. Contact the owner.', 403);
+  if (!MEMBER_STORED_ROLES.includes(doc.role)) {
+    throw httpError('This account is not a team member account. Contact the owner.', 403);
+  }
 
   const migratedRole = normalizeRole(doc.role);
   const patch = { lastLoginAt: new Date() };
@@ -102,7 +122,7 @@ export async function findMemberForSession(id, tokenSessionVersion) {
     return null;
   }
   const doc = await collection().findOne({ _id });
-  if (!doc || doc.active === false) return null;
+  if (!doc || doc.active === false || !MEMBER_STORED_ROLES.includes(doc.role)) return null;
   const role = normalizeRole(doc.role);
   if (!ASSIGNABLE_ROLES.includes(role)) return null;
   if (sessionVersionOf(doc) !== tokenSessionVersion) return null;
@@ -111,7 +131,7 @@ export async function findMemberForSession(id, tokenSessionVersion) {
 
 export async function listMembers() {
   const docs = await collection().find({}).sort({ createdAt: 1 }).toArray();
-  return docs.map(toPublicUser);
+  return docs.filter((doc) => MEMBER_STORED_ROLES.includes(doc.role)).map(toPublicUser);
 }
 
 function cleanRole(role) {
@@ -154,14 +174,12 @@ export async function createMember(actor, { username, password, role } = {}) {
 }
 
 export async function updateMember(actor, { id, role, active } = {}) {
-  const target = await findUserDocById(id);
-  if (!target) throw httpError('User not found.', 404);
+  const target = await findMutableMember(id);
   const nextRole = role === undefined ? normalizeRole(target.role) : cleanRole(role);
-  const nextActive = active === undefined ? target.active !== false : Boolean(active);
-  if (nextRole === 'owner') throw httpError('The owner role cannot be assigned.', 400);
+  const nextActive = active === undefined ? target.active !== false : active === true;
 
   const now = new Date();
-  const securityChanged = nextRole !== target.role || nextActive !== (target.active !== false);
+  const securityChanged = nextRole !== normalizeRole(target.role) || nextActive !== (target.active !== false);
   const patch = { role: nextRole, active: nextActive, updatedAt: now };
   if (securityChanged) patch.sessionVersion = sessionVersionOf(target) + 1;
   await collection().updateOne({ _id: target._id }, { $set: patch });
@@ -169,8 +187,7 @@ export async function updateMember(actor, { id, role, active } = {}) {
 }
 
 export async function resetMemberPassword(actor, { id, newPassword } = {}) {
-  const target = await findUserDocById(id);
-  if (!target) throw httpError('User not found.', 404);
+  const target = await findMutableMember(id);
   const passwordError = validatePassword(newPassword, target.username);
   if (passwordError) throw httpError(passwordError, 400);
   const now = new Date();
@@ -185,15 +202,13 @@ export async function resetMemberPassword(actor, { id, newPassword } = {}) {
 }
 
 export async function removeMember(actorId, id) {
-  const target = await findUserDocById(id);
-  if (!target) throw httpError('User not found.', 404);
+  const target = await findMutableMember(id);
   await collection().deleteOne({ _id: target._id });
   return { id: String(target._id) };
 }
 
 export async function changeMemberPassword(userId, { currentPassword, newPassword } = {}) {
-  const doc = await findUserDocById(userId);
-  if (!doc) throw httpError('Account not found.', 404);
+  const doc = await findMutableMember(userId);
   const ok = await verifyPassword(typeof currentPassword === 'string' ? currentPassword : '', doc.password);
   if (!ok) throw httpError('Current password is incorrect.', 401);
   const passwordError = validatePassword(newPassword, doc.username);

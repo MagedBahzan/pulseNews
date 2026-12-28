@@ -26,6 +26,14 @@ server {
     client_max_body_size 1m;
     server_tokens off;
 
+    # Never serve dotfiles (server/.env, .admin-secret, ...) or private project folders.
+    location ~ /\.(?!well-known/) {
+        return 404;
+    }
+    location ~* ^/(server|admin|docs|deploy|node_modules)(/|$) {
+        return 404;
+    }
+
     # Option A (default): the Node server serves both the API and client/dist.
     location / {
         proxy_pass http://127.0.0.1:5000;
@@ -39,6 +47,7 @@ server {
     # Option B: serve the built client directly from Nginx instead of Node.
     # Set SERVE_CLIENT=false in server/.env, uncomment this block and the
     # /api block below, and comment out Option A.
+    # Point root ONLY at client/dist; never at the project root (that would expose server/.env).
     #
     # root /var/www/newswepsite/client/dist;
     # index index.html;

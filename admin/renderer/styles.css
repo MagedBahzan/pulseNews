@@ -2227,6 +2227,29 @@ select.input {
   color: var(--muted, #6b6f7a);
 }
 
+.badge-owner {
+  background: var(--gold-soft, #fff4dc);
+  color: var(--gold, #8f6100);
+}
+
+.user-row-owner {
+  background: #fbfaf6;
+}
+
+.owner-role-lock {
+  font-weight: 600;
+  color: var(--text-2, #55575e);
+  white-space: nowrap;
+}
+
+.owner-lock-note {
+  display: inline-block;
+  max-width: 230px;
+  color: var(--muted, #868892);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .writer-note {
   margin: 10px 0 0;
   padding: 10px 12px;

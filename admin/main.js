@@ -513,6 +513,13 @@ function registerIpc() {
 
   // ---------- team members (owner only; moderator / writer roles only) ----------
 
+  // The owner account is permanent: never forward an attempt to edit, disable, reset or delete it.
+  const memberId = (value) => {
+    const id = String(value ?? '');
+    if (id.startsWith('owner:')) throw new Error('The owner account cannot be modified, disabled, or deleted.');
+    return encodeURIComponent(id);
+  };
+
   ipcMain.handle('admin:users:list', ownerOnly(() => apiRequest('/api/studio/users')));
 
   ipcMain.handle('admin:users:create', ownerOnly((ctx, payload = {}) =>
@@ -523,21 +530,21 @@ function registerIpc() {
   ));
 
   ipcMain.handle('admin:users:update', ownerOnly((ctx, payload = {}) =>
-    apiRequest(`/api/studio/users/${encodeURIComponent(String(payload?.id ?? ''))}`, {
+    apiRequest(`/api/studio/users/${memberId(payload?.id)}`, {
       method: 'PATCH',
       body: { role: payload?.role, active: payload?.active },
     })
   ));
 
   ipcMain.handle('admin:users:resetPassword', ownerOnly((ctx, payload = {}) =>
-    apiRequest(`/api/studio/users/${encodeURIComponent(String(payload?.id ?? ''))}/reset-password`, {
+    apiRequest(`/api/studio/users/${memberId(payload?.id)}/reset-password`, {
       method: 'POST',
       body: { newPassword: payload?.newPassword },
     })
   ));
 
   ipcMain.handle('admin:users:delete', ownerOnly((ctx, id) =>
-    apiRequest(`/api/studio/users/${encodeURIComponent(String(id ?? ''))}`, { method: 'DELETE' })
+    apiRequest(`/api/studio/users/${memberId(id)}`, { method: 'DELETE' })
   ));
 }
 

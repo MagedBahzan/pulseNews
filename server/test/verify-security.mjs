@@ -7,10 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
+import { hashPassword } from '../src/passwords.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ENTRY = path.resolve(__dirname, '..', 'src', 'index.js');
-const MONGO_BASE = 'mongodb://127.0.0.1:27017';
+// Override with NEWSPULSE_TEST_MONGO_BASE when the local MongoDB listens on a non-default port.
+const MONGO_BASE = (process.env.NEWSPULSE_TEST_MONGO_BASE || 'mongodb://127.0.0.1:27017').replace(/\/+$/, '');
 const suffix = crypto.randomBytes(4).toString('hex');
 const DB1 = `np_verify_${suffix}_a`;
 const DB2 = `np_verify_${suffix}_b`;
@@ -217,6 +219,54 @@ try {
   const writer2Get = await req('GET', `/api/studio/articles/${pendingId}`, { token: writer2 });
   check('writer only sees own articles', writer2Create.status === 201 && writer2List.status === 200 && writer2List.data.items.length === 0 && writer2Get.status === 403);
 
+  // ---------- owner account is permanent; members can never modify user account data ----------
+  const ownerAccountId = ownerSession.data.user.id;
+  const protectedAttempts = [
+    ['role change', 'PATCH', `/api/studio/users/${encodeURIComponent(ownerAccountId)}`, { role: 'writer' }],
+    ['disable', 'PATCH', `/api/studio/users/${encodeURIComponent(ownerAccountId)}`, { active: false }],
+    ['password reset', 'POST', `/api/studio/users/${encodeURIComponent(ownerAccountId)}/reset-password`, { newPassword: 'OwnerReset!234' }],
+    ['delete', 'DELETE', `/api/studio/users/${encodeURIComponent(ownerAccountId)}`, undefined],
+  ];
+  const protectedFailures = [];
+  for (const [label, method, pathname, body] of protectedAttempts) {
+    const r = await req(method, pathname, { token: ownerToken, body });
+    if (r.status !== 403 || !/owner account cannot be modified/i.test(r.data?.message || '')) {
+      protectedFailures.push(`${label}: ${r.status} ${r.data?.message || ''}`);
+    }
+  }
+  check('owner account cannot be role-changed, disabled, password-reset or deleted', protectedFailures.length === 0, protectedFailures.join('; '));
+  const ownerList = await req('GET', '/api/studio/users', { token: ownerToken });
+  check(
+    'user list marks the owner as a protected entry outside editable members',
+    ownerList.status === 200 && ownerList.data?.owner?.protected === true && ownerList.data.owner.role === 'owner' && ownerList.data.items.every((u) => u.role === 'moderator' || u.role === 'writer'),
+    JSON.stringify(ownerList.data?.owner)
+  );
+
+  const targetId = writer2Create.data.id;
+  const memberMutationAttempts = [
+    ['role change', 'PATCH', `/api/studio/users/${targetId}`, { role: 'moderator' }],
+    ['disable', 'PATCH', `/api/studio/users/${targetId}`, { active: false }],
+    ['password reset', 'POST', `/api/studio/users/${targetId}/reset-password`, { newPassword: 'HackedPass!234' }],
+    ['delete', 'DELETE', `/api/studio/users/${targetId}`, undefined],
+    ['create', 'POST', '/api/studio/users', { username: 'intruder1', password: 'Str0ngPass!234', role: 'moderator' }],
+  ];
+  const memberMutationFailures = [];
+  for (const [label, method, pathname, body] of memberMutationAttempts) {
+    const asWriter = await req(method, pathname, { token: writerToken, body });
+    const asModerator = await req(method, pathname, { token: modToken, body });
+    if (asWriter.status !== 403 || asModerator.status !== 403) {
+      memberMutationFailures.push(`${label}: writer=${asWriter.status} moderator=${asModerator.status}`);
+    }
+  }
+  check('content writers and moderators cannot create, edit, disable, reset or delete user accounts', memberMutationFailures.length === 0, memberMutationFailures.join('; '));
+  const targetAfter = await req('GET', '/api/studio/users', { token: ownerToken });
+  const targetRow = targetAfter.data?.items?.find((u) => u.id === targetId);
+  check('member account data is unchanged after refused attempts', targetRow?.role === 'writer' && targetRow?.active === true, JSON.stringify(targetRow));
+
+  const badRolePatch = await req('PATCH', `/api/studio/users/${targetId}`, { token: ownerToken, body: { role: 'owner' } });
+  const badRoleAdmin = await req('POST', '/api/studio/users', { token: ownerToken, body: { username: 'badrole1', password: 'Str0ngPass!234', role: 'admin' } });
+  check('only content writer and moderator roles can be assigned', badRolePatch.status === 400 && badRoleAdmin.status === 400, JSON.stringify([badRolePatch.status, badRoleAdmin.status]));
+
   // ---------- private / local image URLs blocked ----------
   const privateCases = [
     { image: 'http://127.0.0.1:5000/x.png' },
@@ -279,6 +329,40 @@ try {
   check('website DB users collection has no lockout fields', memberDocs.every((u) => u.lockedUntil === undefined && u.failedAttempts === undefined));
   const ownerDocs = await db.collection('users').find({ $or: [{ role: 'owner' }, { username: /^owner/i }] }).toArray();
   check('owner account is not stored in the website database', ownerDocs.length === 0);
+
+  // A manually inserted owner-role row must stay inert and untouchable.
+  const shadowOwnerId = new mongoose.Types.ObjectId();
+  await db.collection('users').insertOne({
+    _id: shadowOwnerId,
+    username: 'shadowowner',
+    usernameLower: 'shadowowner',
+    role: 'owner',
+    active: true,
+    password: await hashPassword('ShadowOwner!234'),
+    sessionVersion: 1,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const shadowLogin = await req('POST', '/api/auth/login', { body: { username: 'shadowowner', password: 'ShadowOwner!234' } });
+  check('a database row with the owner role cannot sign in as a team member', shadowLogin.status === 403, JSON.stringify(shadowLogin.data));
+  const listWithShadow = await req('GET', '/api/studio/users', { token: ownerToken });
+  check(
+    'user list never exposes an owner-role row as an editable member',
+    listWithShadow.status === 200 && !listWithShadow.data.items.some((u) => u.id === String(shadowOwnerId)) && listWithShadow.data.items.every((u) => u.role === 'moderator' || u.role === 'writer')
+  );
+  const shadowEdits = [];
+  for (const [method, pathname, body] of [
+    ['PATCH', `/api/studio/users/${shadowOwnerId}`, { role: 'writer' }],
+    ['PATCH', `/api/studio/users/${shadowOwnerId}`, { active: false }],
+    ['POST', `/api/studio/users/${shadowOwnerId}/reset-password`, { newPassword: 'ShadowReset!234' }],
+    ['DELETE', `/api/studio/users/${shadowOwnerId}`, undefined],
+  ]) {
+    shadowEdits.push(await req(method, pathname, { token: ownerToken, body }));
+  }
+  check('owner-role database row cannot be edited, disabled, reset or deleted', shadowEdits.every((r) => r.status === 403), JSON.stringify(shadowEdits.map((r) => r.status)));
+  const shadowAfter = await db.collection('users').findOne({ _id: shadowOwnerId });
+  check('owner-role database row is unchanged after refused edits', Boolean(shadowAfter) && shadowAfter.role === 'owner' && shadowAfter.active === true);
+  await db.collection('users').deleteOne({ _id: shadowOwnerId });
 
   // ---------- owner database management ----------
   const dbTest = await req('POST', '/api/studio/database/test', { token: ownerToken, body: { uri: MONGO_BASE, database: DB2 } });

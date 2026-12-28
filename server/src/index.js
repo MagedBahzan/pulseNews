@@ -3,8 +3,8 @@ import path from 'node:path';
 import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
-import { config } from './config.js';
-import { connectDB } from './db.js';
+import { config, ENV_PATH } from './config.js';
+import { connectDB, ensurePrivateMode } from './db.js';
 import { seedIfEmpty } from './seed.js';
 import { initOwnerState } from './auth.js';
 import { ensureUserIndexes, migrateLegacyRoles } from './users.js';
@@ -112,6 +112,27 @@ const clientIndex = path.join(config.clientDist, 'index.html');
 const serveClient = config.serveClient && fs.existsSync(clientIndex);
 
 if (serveClient) {
+  // Never expose dotfiles (server/.env, .admin-secret, ...) or private project folders through the SPA fallback.
+  app.use((req, res, next) => {
+    let pathname = req.path;
+    for (let depth = 0; depth < 3; depth += 1) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(pathname);
+      } catch {
+        return res.status(400).json({ message: 'Invalid path' });
+      }
+      if (decoded === pathname) break;
+      pathname = decoded;
+    }
+    const segments = pathname.split('/').filter(Boolean);
+    const isHidden = segments.some((segment) => segment.startsWith('.'));
+    const isInternal = ['server', 'admin', 'docs', 'deploy', 'node_modules'].includes(segments[0]);
+    if (isHidden || isInternal) {
+      return res.status(404).json({ message: 'Route not found' });
+    }
+    return next();
+  });
   app.use(
     express.static(config.clientDist, {
       index: false,
@@ -149,14 +170,25 @@ app.use((err, req, res, next) => {
 });
 
 async function start() {
-  await connectDB();
+  if (fs.existsSync(ENV_PATH)) ensurePrivateMode(ENV_PATH);
+  try {
+    await connectDB();
+  } catch (err) {
+    // The owner lives in the desktop vault and the server keeps its public key, so owner sign-in and
+    // database settings must stay available even when the website database cannot be reached.
+    console.warn(`[server] ${err.message}`);
+    console.warn('[server] starting with the database offline; the owner can sign in and connect a working MongoDB database.');
+  }
   initOwnerState();
-  await migrateLegacyRoles().catch((err) => console.warn('[db] role migration skipped:', err.message));
-  await migrateLegacyArticleStatus().catch((err) => console.warn('[db] article status migration skipped:', err.message));
-  await ensureUserIndexes().catch((err) => console.warn('[db] user indexes skipped:', err.message));
-  if (config.seedOnEmpty) await seedIfEmpty();
+  if (mongoose.connection.readyState === 1) {
+    await migrateLegacyRoles().catch((err) => console.warn('[db] role migration skipped:', err.message));
+    await migrateLegacyArticleStatus().catch((err) => console.warn('[db] article status migration skipped:', err.message));
+    await ensureUserIndexes().catch((err) => console.warn('[db] user indexes skipped:', err.message));
+    if (config.seedOnEmpty) await seedIfEmpty().catch((err) => console.warn('[db] seed skipped:', err.message));
+  }
   app.listen(config.port, config.host, () => {
-    console.log(`[server] listening on http://${config.host}:${config.port} (${config.nodeEnv})`);
+    const dbState = mongoose.connection.readyState === 1 ? '' : ' (database offline)';
+    console.log(`[server] listening on http://${config.host}:${config.port} (${config.nodeEnv})${dbState}`);
     if (serveClient) console.log(`[server] serving website from ${config.clientDist}`);
   });
 }

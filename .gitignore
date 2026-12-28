@@ -3,8 +3,12 @@ dist/
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
 .admin-secret
 .owner-enrollment
+.owner-vault.json
+owner-vault.json
 *.log
 .DS_Store
 Thumbs.db
