@@ -4,6 +4,7 @@ import { getArticle } from '../api.js';
 import { useAsync } from '../hooks.js';
 import ArticleCard, { handleImageError } from '../components/ArticleCard.jsx';
 import { ArticleBody, ArticleGallery } from '../articleBody.jsx';
+import { isSafeImageUrl } from '../safeUrl.js';
 import { formatDate, formatViews, initials, readTime } from '../utils.js';
 
 function ArticleSkeleton() {
@@ -126,7 +127,7 @@ export default function ArticlePage() {
           </div>
         </header>
 
-        {article.image && (
+        {isSafeImageUrl(article.image) && (
           <figure className="article-figure">
             <img
               src={article.image}

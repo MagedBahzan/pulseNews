@@ -3,10 +3,14 @@ import Article from '../models/Article.js';
 import { CATEGORIES } from '../data/articles.js';
 
 const router = Router();
-const LIST_FIELDS = '-content -gallery';
+// Explicit whitelist: moderation fields (review notes, draft revisions, authors' ids) never leave the server.
+const LIST_FIELDS = '_id title slug summary category author image tags views featured publishedAt';
+const DETAIL_FIELDS = `${LIST_FIELDS} content gallery createdAt updatedAt`;
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,159}$/i;
-// Articles submitted from the desktop app stay hidden until an administrator approves them.
-const PUBLIC_FILTER = { status: { $nin: ['pending', 'rejected'] } };
+// Only explicitly published articles are public. Legacy documents are migrated to "published" at startup.
+const PUBLIC_FILTER = Object.freeze({ status: 'published' });
+const MAX_PAGE = 500;
+const QUERY_TIME_MS = 3000;
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -39,7 +43,7 @@ router.get('/articles', async (req, res, next) => {
       });
     }
 
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const pageNum = Math.min(MAX_PAGE, Math.max(1, parseInt(page, 10) || 1));
     const limitNum = Math.min(24, Math.max(1, parseInt(limit, 10) || 9));
     const sortMap = {
       latest: { publishedAt: -1 },
@@ -52,8 +56,10 @@ router.get('/articles', async (req, res, next) => {
       Article.find(filter, LIST_FIELDS)
         .sort(sortObj)
         .skip((pageNum - 1) * limitNum)
-        .limit(limitNum),
-      Article.countDocuments(filter),
+        .limit(limitNum)
+        .maxTimeMS(QUERY_TIME_MS)
+        .lean(),
+      Article.countDocuments(filter).maxTimeMS(QUERY_TIME_MS),
     ]);
 
     res.json({
@@ -72,7 +78,9 @@ router.get('/articles/featured', async (req, res, next) => {
     const limit = Math.min(6, Math.max(1, parseInt(pickString(req.query.limit, 10), 10) || 4));
     const articles = await Article.find({ ...PUBLIC_FILTER, featured: true }, LIST_FIELDS)
       .sort({ publishedAt: -1 })
-      .limit(limit);
+      .limit(limit)
+      .maxTimeMS(QUERY_TIME_MS)
+      .lean();
     res.json({ articles });
   } catch (err) {
     next(err);
@@ -84,7 +92,9 @@ router.get('/articles/trending', async (req, res, next) => {
     const limit = Math.min(10, Math.max(1, parseInt(pickString(req.query.limit, 10), 10) || 5));
     const articles = await Article.find(PUBLIC_FILTER, LIST_FIELDS)
       .sort({ views: -1 })
-      .limit(limit);
+      .limit(limit)
+      .maxTimeMS(QUERY_TIME_MS)
+      .lean();
     res.json({ articles });
   } catch (err) {
     next(err);
@@ -100,8 +110,8 @@ router.get('/articles/:slug', async (req, res, next) => {
     const article = await Article.findOneAndUpdate(
       { ...PUBLIC_FILTER, slug },
       { $inc: { views: 1 } },
-      { new: true }
-    );
+      { new: true, projection: DETAIL_FIELDS, maxTimeMS: QUERY_TIME_MS }
+    ).lean();
     if (!article) {
       return res.status(404).json({ message: 'Article not found' });
     }
@@ -111,7 +121,9 @@ router.get('/articles/:slug', async (req, res, next) => {
       LIST_FIELDS
     )
       .sort({ publishedAt: -1 })
-      .limit(3);
+      .limit(3)
+      .maxTimeMS(QUERY_TIME_MS)
+      .lean();
 
     res.json({ article, related });
   } catch (err) {
@@ -124,7 +136,7 @@ router.get('/categories', async (req, res, next) => {
     const counts = await Article.aggregate([
       { $match: PUBLIC_FILTER },
       { $group: { _id: '$category', count: { $sum: 1 } } },
-    ]);
+    ]).option({ maxTimeMS: QUERY_TIME_MS });
     const countMap = Object.fromEntries(counts.map((c) => [c._id, c.count]));
     const categories = CATEGORIES.map((name) => ({ name, count: countMap[name] || 0 }));
     res.json({ categories, total: Object.values(countMap).reduce((a, b) => a + b, 0) });

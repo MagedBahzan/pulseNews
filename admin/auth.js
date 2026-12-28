@@ -9,20 +9,24 @@ const MAXMEM = 128 * 1024 * 1024;
 export const SCRYPT_PARAMS = Object.freeze({ N: 32768, r: 8, p: 1 });
 
 const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/;
+export const PASSWORD_MIN = 10;
 const WEAK_PASSWORDS = new Set([
   'password',
   'password1',
+  'password12',
   'password123',
-  '12345678',
-  '123456789',
+  'password1234',
   '1234567890',
-  'qwerty123',
-  'qwerty1234',
-  'admin123',
-  'admin1234',
-  'letmein1',
-  'iloveyou1',
-  'welcome1',
+  '12345678910',
+  'qwerty12345',
+  'qwerty123456',
+  'admin12345',
+  'admin123456',
+  'letmein123',
+  'iloveyou12',
+  'welcome123',
+  'newspulse1',
+  'newspulse123',
 ]);
 
 export function normalizeUsername(value) {
@@ -39,7 +43,7 @@ export function validateUsername(username) {
 
 export function validatePassword(password, username = '') {
   if (typeof password !== 'string' || !password) return 'Password is required.';
-  if (password.length < 8) return 'Password must be at least 8 characters.';
+  if (password.length < PASSWORD_MIN) return `Password must be at least ${PASSWORD_MIN} characters.`;
   if (password.length > 128) return 'Password must be 128 characters or fewer.';
   if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
     return 'Password must include at least one letter and one number.';

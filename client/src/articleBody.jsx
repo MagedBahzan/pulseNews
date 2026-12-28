@@ -1,7 +1,7 @@
 import { handleImageError } from './components/ArticleCard.jsx';
+import { isSafeImageUrl } from './safeUrl.js';
 
 const IMAGE_BLOCK = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
-const SAFE_IMAGE_URL = /^(https?:\/\/|\/)/i;
 
 export function parseArticleBody(content = '') {
   const blocks = [];
@@ -13,7 +13,7 @@ export function parseArticleBody(content = '') {
 
     const image = text.match(IMAGE_BLOCK);
     if (image) {
-      if (SAFE_IMAGE_URL.test(image[2])) {
+      if (isSafeImageUrl(image[2])) {
         blocks.push({ type: 'image', caption: image[1].trim(), url: image[2] });
       } else {
         blocks.push({ type: 'paragraph', text });
@@ -93,7 +93,7 @@ export function ArticleGallery({ images }) {
     <section className="article-gallery" aria-label="Photo gallery">
       <h2 className="article-subheading gallery-heading">Photo gallery</h2>
       <div className={`gallery-grid${images.length === 1 ? ' gallery-grid-single' : ''}`}>
-        {images.map((item, index) => (
+        {safeImages.map((item, index) => (
           <figure key={`${item.url}-${index}`} className="gallery-item">
             <img
               src={item.url}

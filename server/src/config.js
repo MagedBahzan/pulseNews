@@ -6,9 +6,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const SERVER_ROOT = path.resolve(__dirname, '..');
 export const PROJECT_ROOT = path.resolve(SERVER_ROOT, '..');
+// State directory holds .env, .admin-secret and .owner-enrollment. Overridable for isolated tests.
+export const STATE_DIR = process.env.NEWSPULSE_STATE_DIR ? path.resolve(process.env.NEWSPULSE_STATE_DIR) : SERVER_ROOT;
+export const ENV_PATH = path.join(STATE_DIR, '.env');
 
-// Always read server/.env so the app behaves the same regardless of the working directory.
-dotenv.config({ path: path.join(SERVER_ROOT, '.env') });
+// Always read the env file so the app behaves the same regardless of the working directory.
+dotenv.config({ path: ENV_PATH });
 
 const toInt = (value, fallback) => {
   const parsed = Number.parseInt(value, 10);
@@ -32,13 +35,14 @@ export const config = {
   host,
   // Base URL the desktop admin app uses to update the running website server.
   serverUrl: (process.env.SERVER_URL || `http://${localHost}:${port}`).trim().replace(/\/+$/, ''),
-  // Optional fixed signing secret for admin API tokens; otherwise a random one is stored in server/.admin-secret.
+  // Optional fixed signing secret for session tokens; otherwise a random one is stored in server/.admin-secret.
   adminSessionSecret: (process.env.ADMIN_SESSION_SECRET || '').trim(),
+  // Number of reverse proxy hops to trust (e.g. 1 behind Nginx). Never "true": that lets clients spoof X-Forwarded-For.
   trustProxy: (process.env.TRUST_PROXY || '').trim(),
 
   // Local MongoDB server installed on this machine (managed separately with MongoDB Compass).
-  mongoUri: (process.env.MONGODB_URI || 'mongodb://127.0.0.1:27018/newswepsite').trim(),
-  mongoDefaultUri: 'mongodb://127.0.0.1:27018',
+  mongoUri: (process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/newswepsite').trim(),
+  mongoDefaultUri: 'mongodb://127.0.0.1:27017',
   defaultDbName: 'newswepsite',
   seedOnEmpty: toBool(process.env.SEED_ON_EMPTY, true),
 
@@ -52,4 +56,12 @@ export const config = {
   rateLimitMax: Math.max(10, toInt(process.env.RATE_LIMIT_MAX, 120)),
 
   siteUrl: (process.env.SITE_URL || 'http://localhost:5173').trim(),
+
+  // Owner (single, responsible manager): only the public key lives here. The private key never leaves the owner's desktop vault.
+  ownerName: (process.env.OWNER_NAME || '').trim(),
+  ownerPublicKey: (process.env.OWNER_PUBLIC_KEY || '').trim(),
+  ownerEnrollmentToken: (process.env.OWNER_ENROLLMENT_TOKEN || '').trim(),
 };
+
+export const OWNER_ENROLLMENT_FILE = path.join(STATE_DIR, '.owner-enrollment');
+export const SESSION_SECRET_FILE = path.join(STATE_DIR, '.admin-secret');

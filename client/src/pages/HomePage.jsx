@@ -5,12 +5,13 @@ import { useAsync } from '../hooks.js';
 import ArticleGrid from '../components/ArticleGrid.jsx';
 import Sidebar from '../components/Sidebar.jsx';
 import { handleImageError } from '../components/ArticleCard.jsx';
+import { isSafeImageUrl } from '../safeUrl.js';
 import { formatRelative, readTime } from '../utils.js';
 
 function HeroMain({ article }) {
   return (
     <article className="hero-main">
-      {article.image && (
+      {isSafeImageUrl(article.image) && (
         <img className="hero-img" src={article.image} alt={article.title} onError={handleImageError} />
       )}
       <div className="hero-overlay" />
@@ -35,7 +36,7 @@ function HeroMain({ article }) {
 function HeroSide({ article }) {
   return (
     <article className="hero-side-card">
-      {article.image && (
+      {isSafeImageUrl(article.image) && (
         <img
           className="hero-img"
           src={article.image}
