@@ -2005,6 +2005,18 @@ select.input {
   gap: 13px;
 }
 
+.auth-tabs {
+  display: flex;
+  width: 100%;
+  margin-bottom: 4px;
+}
+
+.auth-tabs .mode-btn {
+  flex: 1;
+  padding: 7px 12px;
+  font-size: 13px;
+}
+
 .auth-field {
   display: flex;
   flex-direction: column;

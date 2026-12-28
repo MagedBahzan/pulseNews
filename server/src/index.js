@@ -6,8 +6,13 @@ import mongoose from 'mongoose';
 import { config } from './config.js';
 import { connectDB } from './db.js';
 import { seedIfEmpty } from './seed.js';
+import { initOwnerState } from './auth.js';
+import { ensureUserIndexes, migrateLegacyRoles } from './users.js';
+import { migrateLegacyArticleStatus } from './articleService.js';
 import articlesRouter from './routes/articles.js';
-import adminRouter from './routes/admin.js';
+import ownerRouter from './routes/owner.js';
+import authRouter from './routes/auth.js';
+import studioRouter from './routes/studio.js';
 
 const RATE_WINDOW_MS = 60_000;
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
@@ -15,9 +20,11 @@ const API_CSP = "default-src 'none'; frame-ancestors 'none'";
 const app = express();
 app.disable('x-powered-by');
 
-if (config.trustProxy) {
-  const hopCount = /^\d+$/.test(config.trustProxy) ? Number(config.trustProxy) : config.trustProxy === 'true' ? true : config.trustProxy;
-  app.set('trust proxy', hopCount);
+// Only a concrete hop count is accepted: "true" would trust any client-supplied X-Forwarded-For value.
+if (/^[1-5]$/.test(config.trustProxy)) {
+  app.set('trust proxy', Number(config.trustProxy));
+} else if (config.trustProxy) {
+  console.warn('[server] ignoring unsafe TRUST_PROXY value; use a hop count such as 1 behind one reverse proxy');
 }
 
 app.use((req, res, next) => {
@@ -25,6 +32,9 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (config.isProduction && req.secure) {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
   next();
 });
 
@@ -40,7 +50,8 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '16kb' }));
+// Large enough for long articles, still bounded.
+app.use(express.json({ limit: '256kb' }));
 
 // ---------- API rate limiting (in-memory fixed window per client IP) ----------
 
@@ -73,6 +84,7 @@ function rateLimit(req, res, next) {
 
 function apiHeaders(req, res, next) {
   res.setHeader('Content-Security-Policy', API_CSP);
+  res.setHeader('Cache-Control', 'no-store');
   return next();
 }
 
@@ -85,7 +97,9 @@ app.get('/api/health', apiHeaders, (req, res) => {
   });
 });
 
-app.use('/api/admin', apiHeaders, rateLimit, adminRouter);
+app.use('/api/owner', apiHeaders, rateLimit, ownerRouter);
+app.use('/api/auth', apiHeaders, rateLimit, authRouter);
+app.use('/api/studio', apiHeaders, rateLimit, studioRouter);
 app.use('/api', apiHeaders, rateLimit, articlesRouter);
 
 app.use('/api', (req, res) => {
@@ -127,12 +141,19 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
     return res.status(400).json({ message: 'Malformed JSON body' });
   }
-  console.error('[error]', err.message || err);
-  return res.status(500).json({ message: 'Internal server error' });
+  const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+  if (status >= 500) console.error('[error]', err.message || err);
+  return res.status(status).json({
+    message: status >= 500 ? 'Internal server error' : err.message || 'Request failed',
+  });
 });
 
 async function start() {
   await connectDB();
+  initOwnerState();
+  await migrateLegacyRoles().catch((err) => console.warn('[db] role migration skipped:', err.message));
+  await migrateLegacyArticleStatus().catch((err) => console.warn('[db] article status migration skipped:', err.message));
+  await ensureUserIndexes().catch((err) => console.warn('[db] user indexes skipped:', err.message));
   if (config.seedOnEmpty) await seedIfEmpty();
   app.listen(config.port, config.host, () => {
     console.log(`[server] listening on http://${config.host}:${config.port} (${config.nodeEnv})`);

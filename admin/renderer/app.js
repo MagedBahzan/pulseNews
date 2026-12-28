@@ -31,26 +31,35 @@ const SORTS = [
 ];
 
 const DEFAULT_SITE_URL = 'http://localhost:5173';
+const DEFAULT_SERVER_URL = 'http://127.0.0.1:5000';
 const MAX_GALLERY = 12;
-const SAFE_IMAGE_URL = /^https?:\/\/[^\s]+$/i;
 const IDLE_LOCK_MS = 15 * 60 * 1000;
 const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/;
-const PASSWORD_HINT = 'At least 8 characters, including a letter and a number.';
+const PASSWORD_HINT = 'At least 10 characters, including a letter and a number.';
 const WEAK_PASSWORDS = new Set([
   'password',
   'password1',
+  'password12',
   'password123',
-  '12345678',
-  '123456789',
+  'password1234',
   '1234567890',
-  'qwerty123',
-  'qwerty1234',
-  'admin123',
-  'admin1234',
-  'letmein1',
-  'iloveyou1',
-  'welcome1',
+  '12345678910',
+  'qwerty12345',
+  'qwerty123456',
+  'admin12345',
+  'admin123456',
+  'letmein123',
+  'iloveyou12',
+  'welcome123',
+  'newspulse1',
+  'newspulse123',
 ]);
+
+const ROLE_LABELS = {
+  owner: 'Owner · Responsible manager',
+  moderator: 'Moderator · Content review',
+  writer: 'Writer',
+};
 
 const state = {
   view: 'list',
@@ -59,7 +68,6 @@ const state = {
   siteUrl: DEFAULT_SITE_URL,
   status: null,
   settings: null,
-  serverStatus: null,
   overview: null,
   dbResult: null,
   booting: true,
@@ -78,7 +86,8 @@ const state = {
 
 const els = {};
 
-const isAdmin = () => state.user?.role === 'admin';
+const isOwner = () => state.user?.role === 'owner';
+const canReview = () => state.user?.role === 'owner' || state.user?.role === 'moderator';
 
 // Returns false (and reloads to the sign-in screen) when the main process rejected the session.
 function ensureSession(res) {
@@ -197,6 +206,65 @@ function readStats(content) {
   return { words, paragraphs, minutes: words ? Math.max(1, Math.ceil(words / 200)) : 0 };
 }
 
+// ---------- public image URL safety (mirrors server/src/articleService.js) ----------
+
+function isPrivateIpv4(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => n > 255)) return true;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+function isPrivateIpv6(host) {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h.includes(':')) return false;
+  if (h === '::' || h === '::1') return true;
+  if (h.startsWith('::ffff:')) {
+    const tail = h.slice(7);
+    if (tail.includes('.')) return isPrivateIpv4(tail);
+    const m = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (m) {
+      const hi = parseInt(m[1], 16);
+      const lo = parseInt(m[2], 16);
+      return isPrivateIpv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    return true;
+  }
+  return /^(fc|fd|fe8|fe9|fea|feb|ff)/.test(h);
+}
+
+function isPublicHttpUrl(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw || raw.length > 2048 || /[\s"'<>\\]/.test(raw)) return false;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return false;
+  if (isPrivateIpv4(host) || isPrivateIpv6(host)) return false;
+  return true;
+}
+
+const isAllowedImageUrl = (value) => isPublicHttpUrl(value);
+
 // ---------- markdown-ish article parser (mirrors client/src/articleBody.jsx) ----------
 
 const IMAGE_BLOCK = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
@@ -209,7 +277,7 @@ function parseBody(content = '') {
     if (!text) continue;
     const image = text.match(IMAGE_BLOCK);
     if (image) {
-      if (/^(https?:\/\/|\/)/i.test(image[2])) {
+      if (/^\/(?!\/)/.test(image[2]) || isPublicHttpUrl(image[2])) {
         blocks.push({ type: 'image', caption: image[1].trim(), url: image[2] });
       } else {
         blocks.push({ type: 'paragraph', text });
@@ -341,7 +409,7 @@ function imageModal({ title = 'Add image', confirmLabel = 'Use image', initialUr
 
     const refresh = () => {
       const url = urlInput.value.trim();
-      if (SAFE_IMAGE_URL.test(url)) {
+      if (isPublicHttpUrl(url)) {
         imgEl.style.display = 'none';
         emptyEl.style.display = 'block';
         emptyEl.textContent = 'Loading preview…';
@@ -370,8 +438,8 @@ function imageModal({ title = 'Add image', confirmLabel = 'Use image', initialUr
     const submit = () => {
       const url = urlInput.value.trim();
       const caption = capInput.value.replace(/\s+/g, ' ').trim();
-      if (!SAFE_IMAGE_URL.test(url)) {
-        errEl.textContent = 'Enter a full image URL starting with http:// or https://';
+      if (!isPublicHttpUrl(url)) {
+        errEl.textContent = 'Enter a public image URL starting with http:// or https:// (local and private addresses are not allowed)';
         urlInput.focus();
         return;
       }
@@ -430,7 +498,7 @@ function usernameRuleError(username) {
 
 function passwordRuleError(password, username = '') {
   if (!password) return 'Password is required.';
-  if (password.length < 8) return 'Password must be at least 8 characters.';
+  if (password.length < 10) return 'Password must be at least 10 characters.';
   if (password.length > 128) return 'Password must be 128 characters or fewer.';
   if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
     return 'Password must include at least one letter and one number.';
@@ -446,7 +514,7 @@ function passwordRuleError(password, username = '') {
 
 function passwordStrength(password) {
   if (!password) return 0;
-  if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) return 1;
+  if (password.length < 10 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) return 1;
   let score = 1;
   if (password.length >= 12) score += 1;
   if (/[A-Z]/.test(password) && /[a-z]/.test(password)) score += 1;
@@ -454,337 +522,320 @@ function passwordStrength(password) {
   return Math.min(score, 3);
 }
 
-function renderDbErrorScreen(info) {
-  stopIdleTimer();
-  root.textContent = '';
-  const connection = info.connection || {};
-  const errEl = h(
-    'div',
-    { class: 'auth-error', id: 'auth-error', role: 'alert' },
-    info.dbError || 'Could not connect to the database.'
-  );
-
-  const uriInput = h('input', {
-    class: 'input mono-input',
-    id: 'auth-db-uri',
-    type: 'text',
-    placeholder: 'mongodb://127.0.0.1:27018',
-    value: connection.uri || '',
-    autocomplete: 'off',
-    spellcheck: 'false',
-  });
-  const dbInput = h('input', {
-    class: 'input mono-input',
-    id: 'auth-db-name',
-    type: 'text',
-    maxlength: '60',
-    placeholder: 'newswepsite',
-    value: connection.database || '',
-    autocomplete: 'off',
-    spellcheck: 'false',
-  });
-  const syncInput = h('input', { type: 'checkbox', id: 'auth-db-sync', checked: true });
-
-  const resultBox = h('div', { class: 'result-box', id: 'auth-db-result', role: 'status', hidden: true });
-  const showResult = (kind, title, text) => {
-    resultBox.hidden = false;
-    resultBox.className = `result-box ${kind}`;
-    resultBox.textContent = '';
-    resultBox.appendChild(h('b', {}, title));
-    resultBox.appendChild(h('span', {}, text));
-  };
-
-  const retryBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 'auth-retry' }, 'Retry current');
-  const testBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 'auth-db-test' }, 'Test');
-  const connectBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'auth-db-connect' }, 'Connect');
-
-  let busy = false;
-  const setBusy = (next, label) => {
-    busy = next;
-    retryBtn.disabled = next;
-    testBtn.disabled = next;
-    connectBtn.disabled = next;
-    connectBtn.textContent = label || 'Connect';
-  };
-
-  retryBtn.addEventListener('click', async () => {
-    if (busy) return;
-    setBusy(true);
-    retryBtn.textContent = 'Retrying…';
-    let res;
-    try {
-      res = await window.admin.authReconnect();
-    } catch {
-      res = { ok: false, error: 'Could not reach the application service.' };
-    }
-    retryBtn.textContent = 'Retry current';
-    setBusy(false);
-    if (res.ok && res.data.dbConnected) {
-      renderAuth(res.data);
-      return;
-    }
-    showResult('error', 'Database is still unavailable', (res.ok ? res.data.dbError : res.error) || 'Could not connect to the database.');
-  });
-
-  testBtn.addEventListener('click', async () => {
-    if (busy) return;
-    resultBox.hidden = true;
-    setBusy(true);
-    testBtn.textContent = 'Testing…';
-    let res;
-    try {
-      res = await window.admin.authTestConnection({ uri: uriInput.value, database: dbInput.value });
-    } catch {
-      res = { ok: false, error: 'Could not reach the application service.' };
-    }
-    testBtn.textContent = 'Test';
-    setBusy(false);
-    if (!res.ok) {
-      showResult('error', 'Connection failed', res.error || 'Could not connect to that database.');
-      return;
-    }
-    const d = res.data;
-    showResult(
-      'success',
-      'Connection successful',
-      `Reached MongoDB ${d.version ? `v${d.version}` : ''} · database “${d.database}” contains ${numberFmt.format(d.articles)} article${d.articles === 1 ? '' : 's'} in ${d.collections} collection${d.collections === 1 ? '' : 's'}. Press Connect to use it.`
-    );
-  });
-
-  const runConnect = async (event) => {
-    if (event) event.preventDefault();
-    if (busy) return;
-    resultBox.hidden = true;
-    setBusy(true, 'Connecting…');
-    let res;
-    try {
-      res = await window.admin.authConnect({ uri: uriInput.value, database: dbInput.value, syncServerEnv: syncInput.checked });
-    } catch {
-      res = { ok: false, error: 'Could not reach the application service.' };
-    }
-    setBusy(false);
-    if (!res?.ok) {
-      showResult('error', 'Could not connect', res?.error || 'Could not connect to that database.');
-      return;
-    }
-    if (!res.data.dbConnected) {
-      showResult('error', 'Could not connect', res.data.dbError || 'Could not connect to that database.');
-      return;
-    }
-    if (res.data.envUpdated) {
-      toast('server/.env was updated. Sign in as administrator to update the running website server automatically.', 'info');
-    }
-    renderAuth(res.data);
-  };
-  connectBtn.addEventListener('click', () => runConnect());
-
-  const form = h(
-    'form',
-    { class: 'auth-form', id: 'auth-db-form', novalidate: true, onSubmit: runConnect },
-    h(
-      'div',
-      { class: 'auth-field' },
-      h('label', { for: 'auth-db-uri' }, 'New database link (Connection URI)'),
-      uriInput,
-      h(
-        'p',
-        { class: 'auth-hint' },
-        'e.g. mongodb://127.0.0.1:27018 for local MongoDB, or mongodb+srv://user:pass@host/db for Atlas.'
-      )
-    ),
-    h('div', { class: 'auth-field' }, h('label', { for: 'auth-db-name' }, 'Database name'), dbInput),
-    h(
-      'label',
-      { class: 'check-row', for: 'auth-db-sync' },
-      syncInput,
-      h(
-        'span',
-        {},
-        h('b', {}, "Also update the website's server/.env"),
-        h('small', {}, 'Rewrites only the MONGODB_URI line so the API server connects to the same database. The running website server is updated automatically when you sign in as administrator on the new database.')
-      )
-    ),
-    h('div', { class: 'auth-db-actions' }, retryBtn, testBtn, connectBtn),
-    resultBox
-  );
-
-  root.appendChild(
-    h(
-      'div',
-      { class: 'auth-screen' },
-      h(
-        'div',
-        { class: 'auth-panel auth-panel-single auth-panel-db' },
-        h(
-          'div',
-          { class: 'auth-card' },
-          h('h2', { class: 'auth-title' }, 'Database unavailable'),
-          h(
-            'p',
-            { class: 'auth-sub' },
-            'Could not connect to the current database. Make sure MongoDB is running (check it in MongoDB Compass) and retry, or enter a different connection link below.'
-          ),
-          errEl,
-          form,
-          h(
-            'p',
-            { class: 'auth-foot' },
-            h('span', { class: 'auth-foot-dot', 'aria-hidden': 'true' }),
-            'Local MongoDB is managed with MongoDB Compass · connection is set in server/.env or from this screen'
-          )
-        )
-      )
-    )
-  );
-  retryBtn.focus();
-}
-
 function renderAuth(info = {}) {
   stopIdleTimer();
   root.textContent = '';
-  if (info.dbConnected === false) {
-    renderDbErrorScreen(info);
-    return;
-  }
-  const needsSetup = Boolean(info.needsSetup);
+  const server = info.server || {
+    url: info.serverUrl || DEFAULT_SERVER_URL,
+    reachable: false,
+    enrolled: false,
+    enrollmentOpen: false,
+    ownerName: '',
+    error: '',
+  };
+  const vaultExists = Boolean(info.vaultExists);
+  const canEnroll = !vaultExists && server.reachable && server.enrollmentOpen === true;
+  const mode = info.tab === 'member' || info.tab === 'owner' ? info.tab : vaultExists || canEnroll ? 'owner' : 'member';
   const levelLabels = ['', 'Weak', 'Good', 'Strong'];
+  const initialError = info.bootError || '';
 
-  const usernameInput = h('input', {
-    class: 'input',
-    id: 'auth-username',
-    type: 'text',
-    name: 'username',
-    maxlength: '32',
-    autocomplete: 'username',
-    autocapitalize: 'none',
-    spellcheck: 'false',
-    placeholder: needsSetup ? 'Choose a username' : 'Username',
-    value: info.username || '',
-  });
-  const passwordInput = h('input', {
-    class: 'input',
-    id: 'auth-password',
-    type: 'password',
-    name: 'password',
-    maxlength: '128',
-    autocomplete: needsSetup ? 'new-password' : 'current-password',
-    placeholder: needsSetup ? 'Create a strong password' : 'Password',
-  });
+  const errorEl = h('div', { class: 'auth-error', id: 'auth-error', role: 'alert' }, initialError);
+  const fields = [];
+  let usernameInput = null;
+  let passwordInput = null;
   let confirmInput = null;
-  let strengthEl = null;
-  let strengthBars = [];
-  let strengthLabel = null;
+  let enrollInput = null;
+  let submitLabel = 'Sign in';
+  let busyLabel = 'Signing in…';
+  let focusEl = null;
+  let submitHandler = null;
 
-  if (needsSetup) {
-    confirmInput = h('input', {
-      class: 'input',
-      id: 'auth-confirm',
+  const buildInput = (attrs) => h('input', { class: 'input', spellcheck: 'false', ...attrs });
+
+  if (mode === 'owner') {
+    if (info.vaultUnreadable) {
+      fields.push(
+        h(
+          'p',
+          { class: 'auth-sub' },
+          'The owner vault file on this computer cannot be read on this system or is damaged. Restore it from a backup made on the original computer.'
+        )
+      );
+    } else if (vaultExists) {
+      const nameInput = buildInput({
+        id: 'auth-owner-name',
+        type: 'text',
+        value: info.ownerUsername || 'Owner',
+        disabled: true,
+        'aria-label': 'Owner username',
+      });
+      passwordInput = buildInput({
+        id: 'auth-password',
+        type: 'password',
+        name: 'password',
+        maxlength: '128',
+        autocomplete: 'current-password',
+        placeholder: 'Owner password',
+      });
+      fields.push(
+        h('div', { class: 'auth-field' }, h('label', { for: 'auth-owner-name' }, 'Owner (stored on this computer)'), nameInput),
+        h('div', { class: 'auth-field' }, h('label', { for: 'auth-password' }, 'Password'), passwordInput)
+      );
+      submitLabel = 'Sign in as owner';
+      busyLabel = 'Unlocking vault…';
+      focusEl = passwordInput;
+    } else if (canEnroll) {
+      usernameInput = buildInput({
+        id: 'auth-username',
+        type: 'text',
+        name: 'username',
+        maxlength: '32',
+        autocomplete: 'username',
+        autocapitalize: 'none',
+        placeholder: 'Choose an owner username',
+      });
+      passwordInput = buildInput({
+        id: 'auth-password',
+        type: 'password',
+        name: 'password',
+        maxlength: '128',
+        autocomplete: 'new-password',
+        placeholder: 'Create a strong password',
+      });
+      confirmInput = buildInput({
+        id: 'auth-confirm',
+        type: 'password',
+        name: 'confirm',
+        maxlength: '128',
+        autocomplete: 'new-password',
+        placeholder: 'Repeat the password',
+      });
+      enrollInput = buildInput({
+        id: 'auth-enroll-code',
+        type: 'text',
+        name: 'enrollmentCode',
+        maxlength: '256',
+        autocomplete: 'off',
+        autocapitalize: 'none',
+        placeholder: 'One-time enrollment code from the server',
+      });
+      const strengthBars = [0, 1, 2].map(() => h('span', {}));
+      const strengthLabel = h('span', { class: 'strength-label' }, '');
+      const strengthEl = h('div', { class: 'strength', id: 'auth-strength', dataset: { level: '0' } }, h('div', { class: 'strength-bars' }, strengthBars), strengthLabel);
+      passwordInput.addEventListener('input', () => {
+        const level = passwordStrength(passwordInput.value);
+        strengthEl.dataset.level = String(level);
+        strengthLabel.textContent = levelLabels[level];
+      });
+      fields.push(
+        h('div', { class: 'auth-field' }, h('label', { for: 'auth-username' }, 'Owner username'), usernameInput),
+        h('div', { class: 'auth-field' }, h('label', { for: 'auth-password' }, 'Owner password'), passwordInput, strengthEl),
+        h('div', { class: 'auth-field' }, h('label', { for: 'auth-confirm' }, 'Confirm password'), confirmInput),
+        h('p', { class: 'auth-hint' }, PASSWORD_HINT),
+        h(
+          'div',
+          { class: 'auth-field' },
+          h('label', { for: 'auth-enroll-code' }, 'Enrollment code'),
+          enrollInput,
+          h(
+            'p',
+            { class: 'auth-hint' },
+            'One-time code created by the website server in server/.owner-enrollment (or configured with OWNER_ENROLLMENT_TOKEN). It is deleted on the server after successful setup.'
+          )
+        )
+      );
+      submitLabel = 'Create owner account';
+      busyLabel = 'Creating encrypted vault…';
+      focusEl = usernameInput;
+    } else {
+      const reason = !server.reachable
+        ? `Cannot reach the website server at ${server.url}. Make sure the API server is running, then reload the app.`
+        : server.enrolled
+          ? `An owner is already enrolled on this server${server.ownerName ? ` (${server.ownerName})` : ''}. Only one owner is allowed — sign in from the computer that holds the owner vault.`
+          : 'Owner setup is not available on this server right now.';
+      fields.push(h('p', { class: 'auth-sub' }, reason));
+    }
+  } else {
+    usernameInput = buildInput({
+      id: 'auth-username',
+      type: 'text',
+      name: 'username',
+      maxlength: '32',
+      autocomplete: 'username',
+      autocapitalize: 'none',
+      placeholder: 'Username',
+    });
+    passwordInput = buildInput({
+      id: 'auth-password',
       type: 'password',
-      name: 'confirm',
+      name: 'password',
       maxlength: '128',
-      autocomplete: 'new-password',
-      placeholder: 'Repeat the password',
+      autocomplete: 'current-password',
+      placeholder: 'Password',
     });
-    strengthBars = [0, 1, 2].map(() => h('span', {}));
-    strengthLabel = h('span', { class: 'strength-label' }, '');
-    strengthEl = h('div', { class: 'strength', id: 'auth-strength', dataset: { level: '0' } }, h('div', { class: 'strength-bars' }, strengthBars), strengthLabel);
-    passwordInput.addEventListener('input', () => {
-      const level = passwordStrength(passwordInput.value);
-      strengthEl.dataset.level = String(level);
-      strengthLabel.textContent = levelLabels[level];
-    });
-  }
-
-  const errorEl = h('div', { class: 'auth-error', id: 'auth-error', role: 'alert' }, info.bootError || (info.locked ? `Too many failed attempts. Try again in ${info.lockedRemaining || 60}s.` : ''));
-  const submitBtn = h('button', { class: 'btn btn-primary auth-submit', type: 'submit', id: 'auth-submit' }, needsSetup ? 'Create account' : 'Sign in');
-
-  const fields = [
-    h('div', { class: 'auth-field' }, h('label', { for: 'auth-username' }, 'Username'), usernameInput),
-    h(
-      'div',
-      { class: 'auth-field' },
-      h('label', { for: 'auth-password' }, 'Password'),
-      passwordInput,
-      needsSetup ? strengthEl : null
-    ),
-  ];
-  if (needsSetup) {
     fields.push(
-      h('div', { class: 'auth-field' }, h('label', { for: 'auth-confirm' }, 'Confirm password'), confirmInput),
-      h('p', { class: 'auth-hint' }, PASSWORD_HINT)
+      h('div', { class: 'auth-field' }, h('label', { for: 'auth-username' }, 'Username'), usernameInput),
+      h('div', { class: 'auth-field' }, h('label', { for: 'auth-password' }, 'Password'), passwordInput)
     );
+    focusEl = usernameInput;
   }
 
+  const submitBtn = h('button', { class: 'btn btn-primary auth-submit', type: 'submit', id: 'auth-submit' }, submitLabel);
   let busy = false;
   const setBusy = (value) => {
     busy = value;
     submitBtn.disabled = value;
-    submitBtn.textContent = value ? (needsSetup ? 'Creating account…' : 'Signing in…') : needsSetup ? 'Create account' : 'Sign in';
+    submitBtn.textContent = value ? busyLabel : submitLabel;
   };
 
-  const submit = async (event) => {
+  submitHandler = async (event) => {
     event.preventDefault();
     if (busy) return;
     errorEl.textContent = '';
-    const username = usernameInput.value.trim();
-    const password = passwordInput.value;
+    let request = null;
 
-    if (needsSetup) {
-      const ruleError = usernameRuleError(username) || passwordRuleError(password, username);
-      if (ruleError) {
-        errorEl.textContent = ruleError;
-        passwordInput.focus();
+    if (mode === 'owner') {
+      if (info.vaultUnreadable) return;
+      if (vaultExists) {
+        const password = passwordInput.value;
+        if (!password) {
+          errorEl.textContent = 'Enter your owner password.';
+          passwordInput.focus();
+          return;
+        }
+        request = { kind: 'login', payload: { mode: 'owner', password } };
+      } else if (canEnroll) {
+        const username = usernameInput.value.trim();
+        const password = passwordInput.value;
+        const enrollmentCode = enrollInput.value.trim();
+        const ruleError = usernameRuleError(username) || passwordRuleError(password, username);
+        if (ruleError) {
+          errorEl.textContent = ruleError;
+          (usernameRuleError(username) ? usernameInput : passwordInput).focus();
+          return;
+        }
+        if (password !== confirmInput.value) {
+          errorEl.textContent = 'Passwords do not match.';
+          confirmInput.focus();
+          return;
+        }
+        if (!enrollmentCode) {
+          errorEl.textContent = 'Enter the one-time owner enrollment code.';
+          enrollInput.focus();
+          return;
+        }
+        request = { kind: 'setup', payload: { username, password, enrollmentCode } };
+      }
+    } else {
+      const username = usernameInput.value.trim();
+      const password = passwordInput.value;
+      if (!username || !password) {
+        errorEl.textContent = 'Enter your username and password.';
+        (username ? passwordInput : usernameInput).focus();
         return;
       }
-      if (password !== confirmInput.value) {
-        errorEl.textContent = 'Passwords do not match.';
-        confirmInput.focus();
-        return;
-      }
-    } else if (!username || !password) {
-      errorEl.textContent = 'Enter your username and password.';
-      (username ? passwordInput : usernameInput).focus();
+      request = { kind: 'login', payload: { mode: 'member', username, password } };
+    }
+
+    if (!request) {
+      errorEl.textContent = 'Sign-in is not available right now.';
       return;
     }
 
     setBusy(true);
     let res;
     try {
-      res = needsSetup
-        ? await window.admin.setupAccount({ username, password })
-        : await window.admin.login({ username, password });
+      res = request.kind === 'setup' ? await window.admin.setupAccount(request.payload) : await window.admin.login(request.payload);
     } catch {
       res = { ok: false, error: 'Could not reach the application service.' };
     }
     setBusy(false);
 
     if (!res || !res.ok) {
-      errorEl.textContent = res?.error || 'Something went wrong. Try again.';
-      passwordInput.value = '';
+      const message = res?.error || 'Something went wrong. Try again.';
+      errorEl.textContent = message;
+      if (request.kind === 'setup') {
+        // If the server enrolled the key but automatic sign-in failed, a vault now exists locally: switch to sign-in.
+        try {
+          const status = await window.admin.authStatus();
+          if (status?.ok && status.data?.vaultExists && !status.data?.authed) {
+            renderAuth({ ...status.data, tab: 'owner', bootError: message });
+            return;
+          }
+        } catch {
+          // keep the setup form
+        }
+      }
+      if (passwordInput) passwordInput.value = '';
       if (confirmInput) confirmInput.value = '';
-      passwordInput.focus();
+      if (passwordInput) passwordInput.focus();
       return;
     }
 
     state.user = res.data?.user || null;
-    state.username = res.data?.user?.username || username;
+    state.username = res.data?.user?.username || '';
     root.textContent = '';
     bootApp();
   };
 
-  const form = h(
-    'form',
-    { class: 'auth-form', id: 'auth-form', novalidate: true, onSubmit: submit },
-    fields,
-    errorEl,
-    submitBtn
+  const form = h('form', { class: 'auth-form', id: 'auth-form', novalidate: true, onSubmit: submitHandler }, fields, errorEl, submitBtn);
+
+  const tabs = h(
+    'div',
+    { class: 'mode-toggle auth-tabs', role: 'tablist', 'aria-label': 'Account type' },
+    [
+      ['owner', 'Owner'],
+      ['member', 'Team member'],
+    ].map(([key, label]) =>
+      h(
+        'button',
+        {
+          class: `mode-btn${mode === key ? ' active' : ''}`,
+          type: 'button',
+          id: `auth-tab-${key}`,
+          role: 'tab',
+          'aria-selected': mode === key ? 'true' : 'false',
+          onClick: () => {
+            if (key !== mode) renderAuth({ ...info, tab: key });
+          },
+        },
+        label
+      )
+    )
   );
 
-  const points = [
-    'Passwords stored in the database as salted scrypt hashes',
-    'Administrators manage users, roles and article approvals',
-    'Auto-locks after 15 minutes of inactivity',
+  const ownerPoints = [
+    'Owner account and private key stay in an encrypted vault on this computer',
+    'Only the owner public key is enrolled on the website server',
+    'Only one owner is allowed — no account in the database can be given the owner role',
   ];
+  const memberPoints = [
+    'Moderators review, publish and edit articles',
+    'Writers submit their own articles for approval',
+    'Team accounts live in the website database; the owner is never stored there',
+  ];
+  const isSetup = mode === 'owner' && canEnroll && !vaultExists;
+  const sideTitle = mode === 'member' ? 'Team member sign in.' : isSetup ? 'Set up the owner.' : vaultExists ? 'Welcome back, owner.' : 'Owner access.';
+  const sideText =
+    mode === 'member'
+      ? 'Sign in with the moderator or writer account the owner created for you. Articles and reviews go through the website server API.'
+      : isSetup
+        ? 'Create the single responsible manager for this newsroom. It is saved only in an encrypted vault on this computer, never in the website database.'
+        : 'The owner account lives only in the encrypted local vault on the owner’s computer. The server verifies your signature against the enrolled public key.';
+  const cardTitle = mode === 'member' ? 'Sign in' : isSetup ? 'Create owner account' : vaultExists ? 'Owner sign in' : 'Owner';
+  const cardSub =
+    mode === 'member'
+      ? 'Use your team member account from the website database.'
+      : vaultExists
+        ? `Unlock the local vault for “${info.ownerUsername || 'Owner'}”.`
+        : isSetup
+          ? 'One owner only. The vault is protected by your password (scrypt + AES-256-GCM) and this computer’s keystore.'
+          : 'Owner access is managed on the owner’s computer with the local encrypted vault.';
+
+  const serverWarning =
+    server.reachable === false
+      ? h('div', { class: 'auth-error', role: 'status' }, `Website server unavailable at ${server.url}. ${server.error || ''}`)
+      : null;
 
   const panel = h(
     'div',
@@ -796,48 +847,39 @@ function renderAuth(info = {}) {
         'div',
         { class: 'auth-brand' },
         h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'N'),
-        h('div', {}, h('div', { class: 'auth-brand-name' }, 'NewsPulse'), h('div', { class: 'auth-brand-sub' }, 'Studio · Local Admin'))
+        h('div', {}, h('div', { class: 'auth-brand-name' }, 'NewsPulse'), h('div', { class: 'auth-brand-sub' }, 'Studio · Editorial'))
       ),
+      h('div', {}, h('h1', { class: 'auth-side-title' }, sideTitle), h('p', { class: 'auth-side-text' }, sideText)),
       h(
-        'div',
-        {},
-        h('h1', { class: 'auth-side-title' }, needsSetup ? 'Protect your newsroom.' : 'Welcome back.'),
-        h(
-          'p',
-          { class: 'auth-side-text' },
-          needsSetup
-            ? 'Create the first administrator account for this newsroom. It is saved in the database with a hashed password.'
-            : 'Sign in with your account. Administrators manage articles, users and the database; writers submit articles for approval.'
+        'ul',
+        { class: 'auth-points' },
+        (mode === 'member' ? memberPoints : ownerPoints).map((text) =>
+          h('li', {}, h('span', { class: 'auth-point-dot', 'aria-hidden': 'true' }), text)
         )
-      ),
-      h('ul', { class: 'auth-points' }, points.map((text) => h('li', {}, h('span', { class: 'auth-point-dot', 'aria-hidden': 'true' }), text)))
+      )
     ),
     h(
       'div',
       { class: 'auth-card' },
-      h('h2', { class: 'auth-title' }, needsSetup ? 'Create admin account' : 'Sign in'),
-      h(
-        'p',
-        { class: 'auth-sub' },
-        needsSetup
-          ? 'Choose a username and a strong password for the administrator. You can add writers and other administrators later from the Users page.'
-          : info.username
-            ? `Account: ${info.username}`
-            : 'Enter your credentials to unlock the studio.'
-      ),
+      h('h2', { class: 'auth-title' }, cardTitle),
+      h('p', { class: 'auth-sub' }, cardSub),
+      tabs,
+      serverWarning,
       form,
       h(
         'p',
         { class: 'auth-foot' },
         h('span', { class: 'auth-foot-dot', 'aria-hidden': 'true' }),
-        needsSetup ? 'Stored in your database · hashed with scrypt' : 'Protected workspace · NewsPulse Studio'
+        mode === 'owner'
+          ? 'Owner vault · encrypted on this computer only'
+          : 'Protected workspace · NewsPulse Studio'
       )
     )
   );
 
   const screen = h('div', { class: 'auth-screen' }, panel);
   root.appendChild(screen);
-  (needsSetup ? usernameInput : info.username ? passwordInput : usernameInput).focus();
+  (focusEl || submitBtn).focus();
 }
 
 function renderBootError(message) {
@@ -983,86 +1025,6 @@ function changePasswordModal() {
   });
 }
 
-function serverVerifyModal() {
-  return new Promise((resolve) => {
-    const close = (result) => {
-      overlay.remove();
-      document.removeEventListener('keydown', onKey);
-      resolve(result);
-    };
-    const onKey = (e) => {
-      if (e.key === 'Escape') close(false);
-    };
-
-    const passwordInput = h('input', { class: 'input', id: 'sv-password', type: 'password', maxlength: '128', autocomplete: 'current-password' });
-    const errEl = h('div', { class: 'modal-error', id: 'sv-error', role: 'alert' });
-    const okBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'sv-ok' }, 'Verify & continue');
-    let busy = false;
-
-    const submit = async () => {
-      if (busy) return;
-      errEl.textContent = '';
-      const password = passwordInput.value;
-      if (!password) {
-        errEl.textContent = 'Enter your administrator password.';
-        passwordInput.focus();
-        return;
-      }
-      busy = true;
-      okBtn.disabled = true;
-      okBtn.textContent = 'Verifying…';
-      let res;
-      try {
-        res = await window.admin.serverVerify({ password });
-      } catch {
-        res = { ok: false, error: 'Could not reach the application service.' };
-      }
-      busy = false;
-      okBtn.disabled = false;
-      okBtn.textContent = 'Verify & continue';
-      if (!res.ok) {
-        errEl.textContent = res.error || 'Could not verify administrator on the website server.';
-        passwordInput.value = '';
-        passwordInput.focus();
-        return;
-      }
-      state.serverStatus = res.data;
-      close(true);
-    };
-    okBtn.addEventListener('click', () => submit());
-
-    const form = h(
-      'form',
-      { class: 'modal-form', novalidate: true, onSubmit: (e) => { e.preventDefault(); submit(); } },
-      h('p', { class: 'auth-hint' }, 'Enter your administrator password to authorize this change on the running website server. The server only accepts an active administrator account from its current database.'),
-      h('div', { class: 'modal-field' }, h('label', { class: 'field-label', for: 'sv-password' }, 'Administrator password'), passwordInput),
-      errEl
-    );
-
-    const overlay = h(
-      'div',
-      {
-        class: 'modal-overlay',
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-label': 'Verify administrator',
-        onClick: (e) => {
-          if (e.target === overlay) close(false);
-        },
-      },
-      h('div', { class: 'modal modal-lg' }, h('h3', { class: 'modal-title' }, 'Verify administrator'), form, h(
-        'div',
-        { class: 'modal-actions' },
-        h('button', { class: 'btn btn-ghost', type: 'button', id: 'sv-cancel', onClick: () => close(false) }, 'Cancel'),
-        okBtn
-      ))
-    );
-    document.addEventListener('keydown', onKey);
-    modalRoot.appendChild(overlay);
-    passwordInput.focus();
-  });
-}
-
 function renderAccount() {
   const card = els.accountCard;
   if (!card) return;
@@ -1077,7 +1039,7 @@ function renderAccount() {
         'div',
         { class: 'account-meta' },
         h('div', { class: 'account-name', id: 'account-name', title: username }, username),
-        h('div', { class: 'account-role' }, isAdmin() ? 'Administrator' : 'User · Writer')
+        h('div', { class: 'account-role' }, ROLE_LABELS[state.user?.role] || 'Writer')
       )
     )
   );
@@ -1095,7 +1057,7 @@ function renderAccount() {
 
 function buildShell() {
   root.textContent = '';
-  const navItems = isAdmin() ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
+  const navItems = isOwner() ? ADMIN_NAV_ITEMS : canReview() ? ADMIN_NAV_ITEMS.filter((item) => item.key !== 'users' && item.key !== 'database') : USER_NAV_ITEMS;
   const navButtons = navItems.map((item) =>
     h(
       'button',
@@ -1107,7 +1069,7 @@ function buildShell() {
   );
 
   els.navButtons = navButtons;
-  els.dbCard = isAdmin() ? h('div', { class: 'db-card', id: 'db-card' }) : null;
+  els.dbCard = isOwner() ? h('div', { class: 'db-card', id: 'db-card' }) : null;
   els.accountCard = h('div', { class: 'account-card', id: 'account-card' });
   els.viewRoot = h('div', { class: 'view-root' });
   els.main = h('main', { class: 'main' }, els.viewRoot);
@@ -1123,7 +1085,7 @@ function buildShell() {
         'div',
         {},
         h('div', { class: 'brand-name' }, 'NewsPulse'),
-        h('div', { class: 'brand-sub' }, 'Studio · Local Admin')
+        h('div', { class: 'brand-sub' }, 'Studio · Editorial')
       )
     ),
     h('nav', { class: 'nav', 'aria-label': 'Main' }, h('div', { class: 'nav-label' }, 'Workspace'), navButtons),
@@ -1195,8 +1157,8 @@ function renderStatus() {
     h(
       'div',
       { class: 'db-row' },
-      h('b', {}, `MongoDB ${st.version ? `v${st.version}` : 'local'}`),
-      ` · ${st.uri}`
+      h('b', {}, 'MongoDB'),
+      ` · ${st.uri || st.host || 'server'}`
     )
   );
   card.appendChild(
@@ -1220,6 +1182,7 @@ function applyBootstrap(res) {
     state.status = res.data.status;
     state.categories = res.data.categories;
     if (res.data.settings) state.settings = res.data.settings;
+    if (res.data.siteUrl) state.siteUrl = res.data.siteUrl;
     if (res.data.user) {
       state.user = res.data.user;
       state.username = res.data.user.username;
@@ -1247,9 +1210,9 @@ function onNav(key) {
   } else if (key === 'new') {
     openEditor(null);
   } else if (key === 'users') {
-    if (isAdmin()) openUsersView();
+    if (isOwner()) openUsersView();
   } else if (key === 'database') {
-    if (isAdmin()) openDatabaseView();
+    if (isOwner()) openDatabaseView();
   }
 }
 
@@ -1265,12 +1228,12 @@ function renderListView() {
   const header = h(
     'header',
     { class: 'view-header' },
-    h('div', {}, h('h1', { class: 'view-title' }, isAdmin() ? 'Articles' : 'My articles'), subtitle),
+    h('div', {}, h('h1', { class: 'view-title' }, canReview() ? 'Articles' : 'My articles'), subtitle),
     h(
       'button',
       { class: 'btn btn-primary', type: 'button', id: 'new-article-btn', onClick: () => openEditor(null) },
       svgIcon('plus', 16),
-      isAdmin() ? 'New article' : 'Write article'
+      canReview() ? 'New article' : 'Write article'
     )
   );
 
@@ -1450,7 +1413,7 @@ function renderListBody() {
         title: 'No articles found',
         text: hasFilters
           ? 'Nothing matches your current search and filters. Try clearing them.'
-          : isAdmin()
+          : canReview()
             ? 'The database is empty. Write your first article to get started.'
             : 'You have not written any articles yet. Start your first one and submit it for approval.',
         actions: hasFilters
@@ -1468,13 +1431,13 @@ function renderListBody() {
                 },
                 'Clear filters'
               ),
-              h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) }, isAdmin() ? 'New article' : 'Write article'),
+              h('button', { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) }, canReview() ? 'New article' : 'Write article'),
             ]
           : [
               h(
                 'button',
                 { class: 'btn btn-primary', type: 'button', onClick: () => openEditor(null) },
-                isAdmin() ? 'New article' : 'Write article'
+                canReview() ? 'New article' : 'Write article'
               ),
             ],
       })
@@ -1554,13 +1517,14 @@ function statusBadges(item) {
 }
 
 function articleRow(item) {
-  const admin = isAdmin();
+  const reviewer = canReview();
+  const owner = isOwner();
   const live = item.status !== 'pending' && item.status !== 'rejected';
   const needsReview = item.status === 'pending' || Boolean(item.pendingRevision);
   const actions = [
     h('button', { class: 'btn btn-sm btn-ghost', type: 'button', dataset: { action: 'edit' }, onClick: () => openEditor(item.id) }, 'Edit'),
   ];
-  if (admin && needsReview) {
+  if (reviewer && needsReview) {
     actions.push(h('button', { class: 'btn btn-sm btn-primary', type: 'button', dataset: { action: 'approve' }, onClick: () => approveArticle(item) }, 'Approve'));
     actions.push(h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', dataset: { action: 'reject' }, onClick: () => rejectArticle(item) }, 'Reject'));
   }
@@ -1579,7 +1543,7 @@ function articleRow(item) {
       )
     );
   }
-  if (admin) {
+  if (owner) {
     actions.push(
       h('button', { class: 'btn btn-sm btn-danger-ghost', type: 'button', dataset: { action: 'delete' }, onClick: () => deleteArticle(item) }, 'Delete')
     );
@@ -1608,10 +1572,10 @@ function articleRow(item) {
         h('span', {}, formatDate(item.publishedAt)),
         h('span', { class: 'dot' }),
         h('span', {}, `${compactFmt.format(item.views)} views`),
-        admin && item.submittedBy && item.status !== 'published'
+        reviewer && item.submittedBy && item.status !== 'published'
           ? h('span', { class: 'dot' })
           : null,
-        admin && item.submittedBy && item.status !== 'published'
+        reviewer && item.submittedBy && item.status !== 'published'
           ? h('span', {}, `submitted by ${item.submittedBy}`)
           : null
       )
@@ -1675,7 +1639,7 @@ function rejectReasonModal({ title, hint }) {
 }
 
 async function approveArticle(item, refresh = true) {
-  if (!isAdmin()) return false;
+  if (!canReview()) return false;
   const isRevision = Boolean(item.pendingRevision);
   const restores = item.status === 'rejected';
   const ok = await confirmModal({
@@ -1699,7 +1663,7 @@ async function approveArticle(item, refresh = true) {
 }
 
 async function rejectArticle(item, refresh = true) {
-  if (!isAdmin()) return false;
+  if (!canReview()) return false;
   const isRevision = Boolean(item.pendingRevision);
   const result = await rejectReasonModal({
     title: isRevision ? 'Reject submitted changes' : 'Reject article',
@@ -1721,7 +1685,7 @@ async function rejectArticle(item, refresh = true) {
 }
 
 async function deleteArticle(item) {
-  if (!isAdmin()) return;
+  if (!isOwner()) return;
   const ok = await confirmModal({
     title: 'Delete this article?',
     message: `“${item.title}” will be permanently removed from the database. This cannot be undone.`,
@@ -1740,10 +1704,10 @@ async function deleteArticle(item) {
   if (state.view === 'list') loadList();
 }
 
-// ---------- users view (administrators only) ----------
+// ---------- users view (owner only) ----------
 
 async function openUsersView() {
-  if (!isAdmin()) return;
+  if (!isOwner()) return;
   state.view = 'users';
   renderSidebarActive();
   renderUsersView();
@@ -1761,7 +1725,7 @@ function renderUsersView() {
       'div',
       {},
       h('h1', { class: 'view-title' }, 'Users'),
-      h('p', { class: 'view-sub' }, 'Create accounts, change roles and control who can review and publish articles.')
+      h('p', { class: 'view-sub' }, 'Create team accounts, change roles and control who can review and publish articles.')
     ),
     h(
       'button',
@@ -1783,7 +1747,7 @@ function renderUsersView() {
         h(
           'p',
           {},
-          'Administrators review and publish submitted articles, edit or delete any article, manage users and change database settings. Users can write new articles and edit only their own articles — every submission, and every change to a published article, needs administrator approval before it appears on the website.'
+          'The owner (responsible manager) is unique: the owner account lives only in the encrypted vault on the owner’s computer and is never stored in the website database, so the owner role cannot be assigned to any account listed here. Moderators review, approve, reject and publish submitted articles and can edit any article. Writers write new articles and edit only their own — every submission, and every change to a published article, needs owner or moderator approval before it appears on the website. Only the owner can delete articles, manage users or change database settings. Changing a member’s role, disabling them or resetting their password signs them out everywhere.'
         )
       ),
       els.usersBody
@@ -1844,8 +1808,8 @@ function userRow(user) {
       title: self ? 'You cannot change your own role' : 'Change role',
       'aria-label': `Role for ${user.username}`,
     },
-    h('option', { value: 'user', selected: user.role === 'user' }, 'User'),
-    h('option', { value: 'admin', selected: user.role === 'admin' }, 'Administrator')
+    h('option', { value: 'writer', selected: user.role === 'writer' }, 'Writer'),
+    h('option', { value: 'moderator', selected: user.role === 'moderator' }, 'Moderator')
   );
   roleSelect.addEventListener('change', () => changeUserRole(user, roleSelect.value));
 
@@ -1917,7 +1881,7 @@ async function loadUsers() {
 }
 
 async function changeUserRole(user, role) {
-  if (role === user.role || !isAdmin()) return;
+  if (role === user.role || !isOwner()) return;
   const res = await window.admin.updateUser({ id: user.id, role });
   if (!ensureSession(res)) return;
   if (!res.ok) {
@@ -1925,12 +1889,12 @@ async function changeUserRole(user, role) {
     renderUsersBody();
     return;
   }
-  toast(`${user.username} is now ${role === 'admin' ? 'an administrator' : 'a user'}`, 'success');
+  toast(`${user.username} is now ${role === 'moderator' ? 'a moderator' : 'a writer'}`, 'success');
   await loadUsers();
 }
 
 async function toggleUserActive(user) {
-  if (!isAdmin()) return;
+  if (!isOwner()) return;
   const res = await window.admin.updateUser({ id: user.id, active: !user.active });
   if (!ensureSession(res)) return;
   if (!res.ok) {
@@ -1942,10 +1906,10 @@ async function toggleUserActive(user) {
 }
 
 async function deleteUser(user) {
-  if (!isAdmin()) return;
+  if (!isOwner()) return;
   const ok = await confirmModal({
     title: 'Delete this user?',
-    message: `“${user.username}” will be removed from the database and can no longer sign in. Articles they wrote stay in the database.`,
+    message: `“${user.username}” will be removed from the website database and can no longer sign in. Articles they wrote stay in the database.`,
     confirmLabel: 'Delete user',
     danger: true,
   });
@@ -1961,7 +1925,7 @@ async function deleteUser(user) {
 }
 
 function openAddUserModal() {
-  if (!isAdmin()) return Promise.resolve(null);
+  if (!isOwner()) return Promise.resolve(null);
   return new Promise((resolve) => {
     const close = (result) => {
       overlay.remove();
@@ -2001,8 +1965,8 @@ function openAddUserModal() {
     const roleSelect = h(
       'select',
       { class: 'input', id: 'nu-role' },
-      h('option', { value: 'user', selected: true }, 'User — writes articles, submissions need approval'),
-      h('option', { value: 'admin' }, 'Administrator — full access, reviews and publishes')
+      h('option', { value: 'writer', selected: true }, 'Writer — writes articles, submissions need approval'),
+      h('option', { value: 'moderator' }, 'Moderator — reviews, approves and publishes articles')
     );
     const errEl = h('div', { class: 'modal-error', id: 'nu-error', role: 'alert' });
     const okBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'nu-ok' }, 'Create user');
@@ -2065,7 +2029,7 @@ function openAddUserModal() {
         { class: 'modal-field' },
         h('label', { class: 'field-label', for: 'nu-role' }, 'Role'),
         roleSelect,
-        h('p', { class: 'field-hint' }, 'New users get the User role unless you choose Administrator.')
+        h('p', { class: 'field-hint' }, 'New accounts get the Writer role unless you choose Moderator. The owner role cannot be assigned — there is only one owner, stored in the local vault.'),
       ),
       errEl
     );
@@ -2104,7 +2068,7 @@ function openAddUserModal() {
 }
 
 function openResetPasswordModal(user) {
-  if (!isAdmin()) return;
+  if (!isOwner()) return;
   return new Promise((resolve) => {
     const close = (result) => {
       overlay.remove();
@@ -2174,7 +2138,7 @@ function openResetPasswordModal(user) {
       h(
         'p',
         { class: 'modal-text' },
-        `Choose a new password for “${user.username}”. Their current sessions become invalid and any temporary lock is cleared.`
+        `Choose a new password for “${user.username}”. Their current sessions become invalid immediately, so they must sign in again with the new password.`
       ),
       h(
         'div',
@@ -2220,130 +2184,24 @@ function openResetPasswordModal(user) {
 // ---------- database view ----------
 
 async function openDatabaseView() {
+  if (!isOwner()) return;
   state.view = 'database';
   state.dbResult = null;
   state.overview = null;
-  state.serverStatus = null;
   renderSidebarActive();
   renderDatabaseView();
   els.main.scrollTop = 0;
   loadOverview();
-  loadServerStatus();
-}
-
-async function loadServerStatus() {
-  let res;
-  try {
-    res = await window.admin.serverStatus();
-  } catch {
-    res = { ok: false, error: 'Could not reach the application service.' };
-  }
-  state.serverStatus = res.ok
-    ? res.data
-    : {
-        configured: false,
-        url: state.settings?.serverUrl || '',
-        reachable: false,
-        authenticated: false,
-        serverDatabase: '',
-        serverUri: '',
-        adminUser: '',
-        pendingSync: false,
-        error: res.error || 'Could not check the website server.',
-      };
-  if (state.view !== 'database') return state.serverStatus;
-  renderServerPanel();
-  return state.serverStatus;
-}
-
-function renderServerPanel() {
-  const box = els.serverBox;
-  if (!box) return;
-  box.textContent = '';
-  const ss = state.serverStatus;
-  const url = ss?.url || state.settings?.serverUrl || '';
-  let badgeClass = 'offline';
-  let badgeText = 'Checking…';
-  if (ss) {
-    if (!ss.configured) {
-      badgeText = 'Not configured';
-    } else if (ss.reachable && ss.authenticated) {
-      badgeClass = 'online';
-      badgeText = 'Connected · admin verified';
-    } else if (ss.reachable) {
-      badgeText = 'Admin verification needed';
-    } else {
-      badgeText = 'Not reachable';
-    }
-  }
-
-  const refreshBtn = h('button', { class: 'btn btn-ghost', type: 'button', id: 'server-refresh', onClick: () => loadServerStatus() }, '↻ Check server');
-  const verifyBtn =
-    ss?.configured && ss?.reachable && !ss?.authenticated
-      ? h(
-          'button',
-          {
-            class: 'btn btn-primary',
-            type: 'button',
-            id: 'server-verify',
-            onClick: async () => {
-              const ok = await serverVerifyModal();
-              if (ok) {
-                renderServerPanel();
-                toast('Website server administrator verified', 'success');
-              }
-            },
-          },
-          'Verify admin'
-        )
-      : null;
-
-  const body = [];
-  if (!ss) {
-    body.push(h('p', { class: 'overview-loading' }, 'Checking the website server…'));
-  } else {
-    if (ss.configured) {
-      const rows = [h('div', {}, h('dt', {}, 'Server address'), h('dd', { id: 'server-url' }, url))];
-      if (ss.reachable && ss.authenticated) {
-        rows.push(
-          h('div', {}, h('dt', {}, 'Server database'), h('dd', { id: 'server-db' }, `${ss.serverDatabase || '—'}${ss.serverUri ? ` · ${ss.serverUri}` : ''}`)),
-          h('div', {}, h('dt', {}, 'Authorized admin'), h('dd', { id: 'server-admin' }, ss.adminUser || '—'))
-        );
-      }
-      body.push(h('dl', { class: 'db-meta-list' }, ...rows));
-    }
-    if (ss.error) body.push(h('p', { class: 'server-error', id: 'server-error' }, ss.error));
-    if (ss.configured && !ss.authenticated && ss.reachable) {
-      body.push(h('p', { class: 'server-hint' }, 'Verify your administrator password to let the desktop app update the website server database.'));
-    }
-  }
-
-  box.appendChild(
-    h(
-      'div',
-      { class: 'panel-head' },
-      h(
-        'div',
-        { class: 'db-panel-title' },
-        h('h2', { class: 'panel-title' }, 'Website server'),
-        h('span', { class: `conn-badge ${badgeClass}`, id: 'server-badge' }, h('span', { class: `db-dot ${badgeClass}` }), badgeText)
-      ),
-      h('div', { class: 'server-actions' }, refreshBtn, verifyBtn)
-    )
-  );
-  for (const node of body) box.appendChild(node);
 }
 
 async function refreshDatabaseView() {
   state.overview = null;
-  state.serverStatus = null;
   renderDatabaseView();
   const res = await window.admin.reconnect();
   applyBootstrap(res);
   if (state.view !== 'database') return;
   renderDatabaseView();
   if (state.status?.connected) loadOverview();
-  loadServerStatus();
   toast(state.status?.connected ? 'Database connection refreshed' : state.status?.error || 'Still offline', state.status?.connected ? 'success' : 'error');
 }
 
@@ -2363,13 +2221,11 @@ function renderDatabaseView() {
   viewRoot.textContent = '';
   const st = state.status;
   const settings = state.settings || {
-    uri: 'mongodb://127.0.0.1:27018',
+    uri: 'mongodb://127.0.0.1:27017',
     database: 'newswepsite',
-    syncServerEnv: true,
     serverUrl: '',
-    defaults: { uri: 'mongodb://127.0.0.1:27018', database: 'newswepsite' },
-    envPath: '',
-    envUri: null,
+    siteUrl: state.siteUrl,
+    defaults: { uri: 'mongodb://127.0.0.1:27017', database: 'newswepsite' },
     settingsFile: '',
     source: 'default',
   };
@@ -2382,7 +2238,7 @@ function renderDatabaseView() {
       'div',
       {},
       h('h1', { class: 'view-title' }, 'Database'),
-      h('p', { class: 'view-sub' }, 'Administrators only · Connection settings, storage usage and databases on this server.')
+      h('p', { class: 'view-sub' }, 'Owner only · Connection settings, storage usage and databases on the website server.')
     ),
     h('button', { class: 'btn btn-ghost', type: 'button', id: 'db-refresh', onClick: refreshDatabaseView }, '↻ Refresh status')
   );
@@ -2393,7 +2249,7 @@ function renderDatabaseView() {
     class: 'input mono-input',
     id: 's-uri',
     type: 'text',
-    placeholder: settings.defaults?.uri || 'mongodb://127.0.0.1:27018',
+    placeholder: settings.defaults?.uri || 'mongodb://127.0.0.1:27017',
     value: settings.uri,
     autocomplete: 'off',
     spellcheck: 'false',
@@ -2447,6 +2303,7 @@ function renderDatabaseView() {
     const res = await window.admin.testSettings({ uri: uriInput.value, database: dbInput.value });
     testBtn.textContent = 'Test connection';
     setBusy(false);
+    if (!ensureSession(res)) return;
     if (!res.ok) {
       state.dbResult = { kind: 'error', title: 'Connection failed', text: res.error };
       showResult();
@@ -2476,52 +2333,31 @@ function renderDatabaseView() {
     state.dbResult = null;
     showResult();
     setBusy(true, 'Connecting…');
-    let res = await window.admin.saveSettings({ uri: uriInput.value, database: dbInput.value });
-    if (!res.ok && res.code === 'SERVER_AUTH_REQUIRED') {
-      setBusy(false);
-      const verified = await serverVerifyModal();
-      if (!verified) {
-        state.dbResult = {
-          kind: 'error',
-          title: 'Website server not updated',
-          text: 'Administrator verification on the website server is required before the database can be changed. Nothing was changed.',
-        };
-        showResult();
-        return;
-      }
-      setBusy(true, 'Connecting…');
-      res = await window.admin.saveSettings({ uri: uriInput.value, database: dbInput.value });
-    }
+    const res = await window.admin.saveSettings({ uri: uriInput.value, database: dbInput.value });
     saveBtn.textContent = 'Save & connect';
     setBusy(false);
+    if (!ensureSession(res)) return;
     if (!res.ok) {
       state.dbResult = { kind: 'error', title: 'Could not save connection', text: res.error };
       showResult();
-      await loadServerStatus();
-      return;
-    }
-    if (res.data.reloginRequired) {
-      toast(`Connected to “${res.data.database}”. The website server is now using it. Sign in again with an account from that database.`, 'info');
-      setTimeout(() => location.reload(), 1600);
       return;
     }
     applyBootstrap(res);
     state.overview = null;
     const d = res.data.status;
     const text =
-      `Connected to MongoDB ${d.version ? `v${d.version}` : ''} at ${d.uri} · database “${d.database}” (${numberFmt.format(d.articles)} article${d.articles === 1 ? '' : 's'}).` +
+      `Connected to MongoDB at ${d.uri} · database “${d.database}” (${numberFmt.format(d.articles)} article${d.articles === 1 ? '' : 's'}).` +
       serverSummaryText(res.data.server || { database: d.database });
     state.dbResult = { kind: 'success', title: 'Connection saved and website server updated', text };
     renderDatabaseView();
     loadOverview();
-    loadServerStatus();
     toast('Website server updated to the new database', 'success');
   });
 
   const runReset = guard(async () => {
     const ok = await confirmModal({
       title: 'Restore default connection?',
-      message: `The app will reconnect to the local database (${settings.defaults?.uri} / ${settings.defaults?.database}), the running website server will switch to it, and the saved settings file will be removed.`,
+      message: `The running website server will switch back to the default local database (${settings.defaults?.uri} / ${settings.defaults?.database}) and MONGODB_URI in server/.env will be rewritten.`,
       confirmLabel: 'Restore defaults',
     });
     if (!ok) return;
@@ -2529,35 +2365,13 @@ function renderDatabaseView() {
     showResult();
     setBusy(true, 'Save & connect');
     resetBtn.textContent = 'Restoring…';
-    let res = await window.admin.resetSettings();
-    if (!res.ok && res.code === 'SERVER_AUTH_REQUIRED') {
-      resetBtn.textContent = 'Restore defaults';
-      setBusy(false);
-      const verified = await serverVerifyModal();
-      if (!verified) {
-        state.dbResult = {
-          kind: 'error',
-          title: 'Website server not updated',
-          text: 'Administrator verification on the website server is required before the database can be changed. Nothing was changed.',
-        };
-        showResult();
-        return;
-      }
-      setBusy(true, 'Save & connect');
-      resetBtn.textContent = 'Restoring…';
-      res = await window.admin.resetSettings();
-    }
+    const res = await window.admin.resetSettings();
     resetBtn.textContent = 'Restore defaults';
     setBusy(false);
+    if (!ensureSession(res)) return;
     if (!res.ok) {
       state.dbResult = { kind: 'error', title: 'Could not restore defaults', text: res.error };
       showResult();
-      await loadServerStatus();
-      return;
-    }
-    if (res.data.reloginRequired) {
-      toast(`Connected to “${res.data.database}”. The website server is now using it. Sign in again with an account from that database.`, 'info');
-      setTimeout(() => location.reload(), 1600);
       return;
     }
     applyBootstrap(res);
@@ -2570,7 +2384,6 @@ function renderDatabaseView() {
     };
     renderDatabaseView();
     loadOverview();
-    loadServerStatus();
     toast('Default connection restored on the website server', 'success');
   });
 
@@ -2592,7 +2405,7 @@ function renderDatabaseView() {
         )
       ),
       connected
-        ? h('span', { class: 'db-current' }, `Active: ${st.uri} / ${st.database}${st.version ? ` · MongoDB v${st.version}` : ''}`)
+        ? h('span', { class: 'db-current' }, `Active: ${st.uri} / ${st.database}`)
         : h('span', { class: 'db-current' }, st?.error || '')
     ),
     h(
@@ -2606,7 +2419,7 @@ function renderDatabaseView() {
         h(
           'div',
           { class: 'field-hint' },
-          'MongoDB server address, e.g. mongodb://127.0.0.1:27018 (local MongoDB on this computer), mongodb://user:pass@host:27017 (remote), or mongodb+srv://… (Atlas). The local database runs as a separate service on this machine and is managed with MongoDB Compass; the app only connects to it.'
+          'MongoDB server address, e.g. mongodb://127.0.0.1:27017 (local MongoDB), mongodb://user:pass@host:27017 (remote), or mongodb+srv://… (Atlas). The URI is sent to the website server, which makes the connection — this computer never connects to MongoDB and stores no database credentials.'
         )
       ),
       h(
@@ -2614,7 +2427,7 @@ function renderDatabaseView() {
         { class: 'field' },
         h('label', { class: 'field-label', for: 's-database' }, 'Database name'),
         dbInput,
-        h('div', { class: 'field-hint' }, 'The database the admin app and website use. If the database does not exist yet it is created on the first saved article.')
+        h('div', { class: 'field-hint' }, 'The database the website server uses. If the database does not exist yet it is created on the first saved article.')
       )
     ),
     h('div', { class: 'settings-actions' }, testBtn, h('span', { class: 'actions-spacer' }), resetBtn, saveBtn),
@@ -2626,32 +2439,23 @@ function renderDatabaseView() {
       h(
         'p',
         {},
-        'Save & connect checks that the address is reachable, then asks the running website server to switch to the new database before the desktop app commits the change. Only an active administrator account can authorize this: the desktop app signs in to the server with your administrator password, and the server re-checks the account on every request. The server switches its live connection immediately and rewrites only the MONGODB_URI line in server/.env (other settings such as PORT are left untouched), so no restart is needed. The choice is stored on this computer in settings.json, so the admin app reconnects to it every time it starts.'
+        'Only the owner can change the database. Every request is authorized by the owner’s signed session — the owner account is never stored in the database. The website server tests the address, switches its live MongoDB connection immediately and rewrites only the MONGODB_URI line in server/.env (other settings such as PORT are left untouched), so no restart is needed. The owner session stays valid because the owner lives in the local vault, not in the database.'
       )
     ),
     h(
       'dl',
       { class: 'db-meta-list' },
-      h('div', {}, h('dt', {}, 'Website server'), h('dd', { id: 'meta-server-url' }, settings.serverUrl || '—')),
+      h('div', {}, h('dt', {}, 'Website server (API)'), h('dd', { id: 'meta-server-url' }, settings.apiUrl || settings.serverUrl || '—')),
+      h('div', {}, h('dt', {}, 'Website URL'), h('dd', {}, settings.siteUrl || state.siteUrl || '—')),
       h('div', {}, h('dt', {}, 'Admin settings file'), h('dd', {}, settings.settingsFile || '—')),
-      h('div', {}, h('dt', {}, 'Website env file'), h('dd', {}, settings.envPath || '—')),
-      h(
-        'div',
-        {},
-        h('dt', {}, 'MONGODB_URI in server/.env'),
-        h('dd', {}, settings.envUri || 'not set')
-      ),
       h(
         'div',
         {},
         h('dt', {}, 'Connection source'),
-        h('dd', {}, settings.source === 'file' ? 'Saved connection settings' : 'Defaults / environment')
+        h('dd', {}, settings.source === 'file' ? 'Saved in server/.env' : 'Defaults / environment')
       )
     )
   );
-
-  // --- website server panel ---
-  els.serverBox = h('section', { class: 'panel db-panel', id: 'server-panel' });
 
   // --- overview panel ---
   els.overviewBox = h('div', { class: 'overview-box', id: 'db-overview' });
@@ -2663,10 +2467,8 @@ function renderDatabaseView() {
   );
 
   viewRoot.appendChild(formPanel);
-  viewRoot.appendChild(els.serverBox);
   viewRoot.appendChild(overviewPanel);
   showResult();
-  renderServerPanel();
   renderOverview();
 }
 
@@ -2839,7 +2641,7 @@ function renderEditorView() {
   const a = editor.article;
   const gallery = editor.gallery;
   const isEdit = Boolean(editor.id);
-  const adminMode = isAdmin();
+  const adminMode = canReview();
   const viewRoot = els.viewRoot;
   viewRoot.textContent = '';
 
@@ -2920,7 +2722,7 @@ function renderEditorView() {
       title = adminMode ? 'Waiting for review' : 'Pending approval';
       text = adminMode
         ? `Submitted by ${a.submittedBy || 'a writer'}${a.submittedAt ? ` on ${formatDate(a.submittedAt)}` : ''}. Approve to publish it on the website, or reject it with a reason.`
-        : `Submitted${a.submittedAt ? ` on ${formatDate(a.submittedAt)}` : ''} and waiting for an administrator to review it. It stays hidden from the website until approved.`;
+        : `Submitted${a.submittedAt ? ` on ${formatDate(a.submittedAt)}` : ''} and waiting for an owner or moderator to review it. It stays hidden from the website until approved.`;
       if (adminMode) {
         actions.push(
           h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'banner-approve', onClick: async () => { if (await approveArticle(a, false)) openEditor(a.id); } }, 'Approve & publish'),
@@ -2953,7 +2755,7 @@ function renderEditorView() {
         title = 'Viewing submitted version';
         text = adminMode
           ? 'These are the changes waiting for approval. Approve them to update the live article, or reject them to keep the live article as it is.'
-          : 'These are the changes waiting for administrator approval. They are not on the website yet. Saving replaces this pending request with your current edits.';
+          : 'These are the changes waiting for owner or moderator approval. They are not on the website yet. Saving replaces this pending request with your current edits.';
         actions.push(
           h('button', { class: 'btn btn-sm btn-ghost', type: 'button', id: 'banner-live', onClick: () => openEditor(a.id) }, 'Back to live version')
         );
@@ -2968,7 +2770,7 @@ function renderEditorView() {
         title = adminMode ? 'Changes awaiting review' : 'Changes pending approval';
         text = adminMode
           ? `Submitted by ${rev.submittedBy || 'a writer'}${rev.submittedAt ? ` on ${formatDate(rev.submittedAt)}` : ''}. The live article is unchanged until you approve.`
-          : `Your edits${rev.submittedAt ? ` from ${formatDate(rev.submittedAt)}` : ''} are waiting for administrator approval. The live article stays as it was until then.`;
+          : `Your edits${rev.submittedAt ? ` from ${formatDate(rev.submittedAt)}` : ''} are waiting for owner or moderator approval. The live article stays as it was until then.`;
         actions.push(
           h('button', { class: 'btn btn-sm btn-ghost', type: 'button', id: 'banner-load-rev', onClick: () => loadRevision(rev) }, 'Load submitted version')
         );
@@ -3365,7 +3167,7 @@ function renderEditorView() {
 
   const updatePreview = () => {
     const url = imageInput.value.trim();
-    if (SAFE_IMAGE_URL.test(url)) {
+    if (isAllowedImageUrl(url)) {
       previewText.textContent = 'Loading preview…';
       previewText.style.display = 'block';
       previewImg.style.display = 'none';
@@ -3374,7 +3176,7 @@ function renderEditorView() {
       previewImg.removeAttribute('src');
       previewImg.style.display = 'none';
       previewText.style.display = 'block';
-      previewText.textContent = url ? 'Image URL must start with http:// or https://' : 'Paste an image URL to preview it here';
+      previewText.textContent = url ? 'Enter a public http(s) image URL (local and private addresses are not allowed)' : 'Paste an image URL to preview it here';
     }
   };
   previewImg.addEventListener('load', () => {
@@ -3475,7 +3277,7 @@ function renderEditorView() {
             : h(
                 'p',
                 { class: 'field-hint writer-note', id: 'writer-note' },
-                'Articles you submit are reviewed by an administrator before they appear on the website. Featured placement and publication date are managed by administrators.'
+                'Articles you submit are reviewed by the owner or a moderator before they appear on the website. Featured placement and publication date are managed by the owner and moderators.'
               )
         ),
         isEdit
@@ -3542,11 +3344,19 @@ function renderEditorView() {
     if (!values.summary.trim()) errors.summary = 'Summary is required.';
     else if (values.summary.trim().length > 400) errors.summary = 'Summary must be 400 characters or fewer.';
     if (values.content.trim().length < 40) errors.content = 'Content must be at least 40 characters.';
-    if (values.image.trim() && !SAFE_IMAGE_URL.test(values.image.trim())) {
-      errors.image = 'Image URL must start with http:// or https://.';
+    else if (
+      values.content.split(/\n\s*\n/).some((chunk) => {
+        const m = chunk.trim().match(IMAGE_BLOCK);
+        return m && !isAllowedImageUrl(m[2]);
+      })
+    ) {
+      errors.content = 'Article content contains an image URL that is not a public image address (local and private addresses are not allowed).';
     }
-    if (values.gallery.some((g) => !SAFE_IMAGE_URL.test(g.url))) {
-      errors.gallery = 'Every gallery image needs a valid http(s) URL.';
+    if (values.image.trim() && !isAllowedImageUrl(values.image.trim())) {
+      errors.image = 'Cover image URL must be a public address starting with http:// or https:// (local and private addresses are not allowed).';
+    }
+    if (values.gallery.some((g) => !isAllowedImageUrl(g.url))) {
+      errors.gallery = 'Every gallery image needs a public image URL starting with http:// or https:// (local and private addresses are not allowed).';
     }
     if (values.gallery.length > MAX_GALLERY) {
       errors.gallery = `A gallery can hold up to ${MAX_GALLERY} images.`;

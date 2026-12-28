@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { formatRelative } from '../utils.js';
+import { isSafeImageUrl } from '../safeUrl.js';
 
 export function handleImageError(e) {
   e.currentTarget.classList.add('img-broken');
@@ -10,7 +11,7 @@ export default function ArticleCard({ article, showSummary = true, compact = fal
     <article className={`card${compact ? ' card-compact' : ''}`}>
       <Link to={`/article/${article.slug}`} className="card-link">
         <div className="card-media">
-          {article.image && (
+          {isSafeImageUrl(article.image) && (
             <img
               src={article.image}
               alt={article.title}
